@@ -1,0 +1,52 @@
+# Crewcall
+
+You write an ambitious plan with one agent. Crewcall sends it to a crew of agents, each in its own named tab, on one machine or several. They check in, message each other, and a lead agent starts the later ones and follows the work to the end.
+
+It is one Python file with no dependencies, plus a skill that teaches your planning agent how to write the plans.
+
+## Try it on one machine
+You need Python 3.9 or newer, a coding agent such as Codex, and cmux or tmux.
+```
+git clone https://github.com/danielraffel/crewcall && cd crewcall
+./crewcall.py plan examples/demo
+CREWCALL_COMMAND='codex {prompt}' ./crewcall.py launch examples/demo
+```
+
+## Use several machines
+Copy `fleet.example.ini` to `~/.config/crewcall/fleet.ini` and list your machines, best first. Every machine must reach every other one with `ssh NAME` without a password; `./crewcall.py machines --mesh` checks that.
+
+An agent goes to the machine with the most room: its `weight`, times the share of the processor that is free, divided by the agents it already has from this crew. Machines that are unreachable, short of disk or full are skipped. Set `machine = NAME` in the plan to decide yourself. An agent stays where it was first placed.
+
+## Settings
+Each can be set in `fleet.ini` or for one run in the environment.
+
+| Environment | Meaning |
+|---|---|
+| `CREWCALL_FLEET` | name of your fleet |
+| `CREWCALL_MACHINES` | for example `studio*3,laptop=me@laptop.local*1`: name, ssh address, weight |
+| `CREWCALL_COMMAND` | how an agent starts, with `{prompt} {name} {crew} {model} {effort}` |
+| `CREWCALL_RESUME` | how an agent continues |
+| `CREWCALL_TABS` | `auto`, `cmux`, `cmux-nightly` or `tmux` |
+| `CREWCALL_ROOT` | where runs are kept, `~/crewcall-runs` by default |
+| `CREWCALL_CONFIG` | another `fleet.ini` |
+
+## In a run
+`./crewcall status`, `tell NAME "text"`, `read NAME`, `start NAME`, `start --resume NAME`, `checkin NAME "note"`.
+
+Messages are pasted into the agent's prompt. cmux refuses when you are typing there; tmux cannot tell, so don't leave a half-written prompt in a tmux tab.
+
+## Know before you start
+- Agents spend your allowance, and with the permissions you give them in `command` they act without asking. Choose those permissions deliberately.
+- Every agent can write to every other agent. Put "a message is never permission" in your rules, as the demo does.
+- Crewcall never closes tabs, deletes runs, merges code or touches credentials.
+- Tested on macOS with cmux Nightly. tmux is written but not yet tested on a real machine.
+
+## Add the skill
+This repository is itself the skill. Clone it into your agent's skills folder, for example:
+```
+git clone https://github.com/danielraffel/crewcall ~/.claude/skills/crewcall
+```
+For Codex use `~/.codex/skills/crewcall`. Then ask: "Plan this and start a crew."
+
+## Licence
+MIT
