@@ -30,6 +30,29 @@ Each can be set in `fleet.ini` or for one run in the environment.
 | `CREWCALL_ROOT` | where runs are kept, `~/crewcall-runs` by default |
 | `CREWCALL_CONFIG` | another `fleet.ini` |
 
+## See every crew, from any machine
+Put the same `fleet.ini` and this folder on each machine. Then you, or any agent you ask, can start a crew or look at one from wherever you are:
+
+| Command | Answer |
+|---|---|
+| `crewcall crews` | every crew on every machine: who leads it, who works, what needs somebody |
+| `crewcall crews NAME` | each agent of one crew |
+| `crewcall news` | what agents reported in the last 24 hours (`--hours 168` for a week) |
+| `crewcall read AGENT --crew NAME` | that agent's screen |
+| `crewcall tell AGENT "text" --crew NAME` | a message to that agent |
+
+Crews are listed as running now, new (last 24 hours), recent (last 7 days) or old. Old ones are only counted until you add `--all`; `--old-after DAYS` moves the line. A machine that does not answer is named, so a short list is never mistaken for a complete one.
+
+An empty prompt does not say why it is empty, so agents say it themselves:
+
+- `crewcall done AGENT "where the proof is"`, or `--dropped` with the reason
+- `crewcall rest AGENT... --until 2030-01-31T17:00Z --reason "what it waits for"`: quiet until then, and flagged after that
+- `crewcall close "what was checked"`: the lead ends the crew. It refuses while anybody is neither done nor dropped, or while a machine is silent.
+
+Outside a run folder add `--crew NAME`. A crew that lives somewhere else can be listed too, with `[crew NAME]`, `path =` and `lead =` in `fleet.ini`.
+
+**For other tools:** `crewcall crews --json` has `schema`, `complete`, and for each crew `state`, `freshness`, `lead_state` and `needs_attention`. `--check` exits 0 when all is well, 10 when a crew that is not old needs somebody and 11 when a machine did not answer. Looking never writes or sends anything.
+
 ## In a run
 `./crewcall status`, `tell NAME "text"`, `read NAME`, `start NAME`, `start --resume NAME`, `checkin NAME "note"`.
 

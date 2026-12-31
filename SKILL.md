@@ -1,11 +1,13 @@
 ---
 name: crewcall
-description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, or asks to continue or check a running crew.
+description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, or asks from any machine which crews are running, who leads them, how far they are, what is finished, or to check in on, message or continue one.
 ---
 
 # Crewcall
 
 In this file `crewcall` means `python3 crewcall.py` in the folder that holds this file.
+
+**Asked only how things stand?** Run `crewcall crews`, then `crewcall crews NAME` for detail and `crewcall news` for what was reported lately. This works on any machine of the fleet and changes nothing. Say what is running now, who leads it, what is new, and what needs the user; mention old crews only by number. If a machine did not answer, say so. To check in on an agent: `crewcall read AGENT --crew NAME`. Send it something with `crewcall tell AGENT "text" --crew NAME` only when the user wants that. "idle and did not say why" means nobody recorded a reason, not that the work is done.
 
 You are the planner. You write the plan, launch the crew, prove that it runs, then leave the daily running to the lead agent.
 
@@ -44,4 +46,6 @@ In the run folder: `./crewcall status`, then `./crewcall read NAME` for any agen
 Then tell the user: which tabs are on which machine, what starts later and why, and where the plan is.
 
 ## 4. Later
+Nobody just stops. An agent that is finished runs `done`, one that waits runs `rest` with an end time, and the lead runs `close` after checking every "Done when". A pause to save allowance is a `rest` too: record it for all of them at once and tell the user.
+
 `./crewcall status` gives the state, the lead's `BOARD.md` the detail. `./crewcall start --resume NAME` continues an agent that stopped. A changed plan: edit the plan folder, `crewcall sync FOLDER`, then `./crewcall tell` whoever it concerns. Report what is proven, and say what is not.

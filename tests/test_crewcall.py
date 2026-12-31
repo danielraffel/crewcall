@@ -1,4 +1,4 @@
-import importlib.util, os, pathlib, shutil, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, pathlib, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("crewcall", ROOT / "crewcall.py")
@@ -105,6 +105,113 @@ class OneMachine(Base):
         self.go("sync", str(self.plan)); (self.run_dir / "lead/STATUS.md").write_text("mine")
         (self.plan / "lead/START.md").write_text("changed"); r = self.go("sync", str(self.plan)); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.run_dir / "lead/STATUS.md").read_text(), "mine"); self.assertEqual((self.run_dir / "lead/START.md").read_text(), "changed")
+
+
+def tab(n, state="", at="2026-01-01T00:00Z", machine="a", error=""):
+    screens = {"working": "busy (esc to interrupt)", "idle": "> ", "question": "Do you want to proceed?\n1. Yes", "limit": "usage limit reached", "blank": ""}
+    return (f"{n} {machine} cmux S-{n} W {at}", at), dict(text=screens.get(state), error=error, machine=machine)
+
+
+def crew(states, **more):
+    k = dict(name="c", lead="lead", machines={"a": "/x"}, agents={n: n for n in states}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set())
+    for n, st in states.items():
+        if st: k["tabs"][n], k["screens"][n] = tab(n, st)
+    return {**k, **more}
+
+
+def rec(state, days=0.0, until=""):
+    return dict(state=state, at=cc.stamp(cc.datetime.datetime.fromtimestamp(time.time() - days * 86400, cc.datetime.timezone.utc)), until=until, note="n", name="x")
+
+
+class Judge(Base):
+    def test_a_screen_that_cannot_be_read_is_never_called_closed(self):
+        for s in (None, dict(text=None, error="timed out"), dict(text="  ", error="")): self.assertEqual(cc.on_screen(s), "unknown")
+        self.assertEqual(cc.on_screen(dict(text=None, error="Surface not found")), "closed")
+
+    def test_idle_without_a_reason_needs_somebody_and_a_rest_does_not(self):
+        r = cc.judge(crew({"lead": "idle"}), {}); self.assertIn("did not say why", r["needs_attention"][0])
+        r = cc.judge(crew({"lead": "idle"}, records={"lead": rec("rest", until="2999-01-01T00:00:00Z")}), {})
+        self.assertEqual((r["state"], r["agents"]["lead"]["state"], r["needs_attention"]), ("resting", "resting", []))
+        r = cc.judge(crew({"lead": "idle"}, records={"lead": rec("rest", 1, "2020-01-01T00:00:00Z")}), {}); self.assertIn("rest ended", r["needs_attention"][0])
+
+    def test_question_and_limit_need_somebody(self):
+        r = cc.judge(crew({"lead": "question", "b": "limit"}), {}); self.assertEqual(len(r["needs_attention"]), 2)
+
+    def test_done_until_it_works_again_or_is_started_again(self):
+        self.assertEqual(cc.judge(crew({"lead": "idle"}, records={"lead": rec("done")}), {})["state"], "all agents done")
+        self.assertEqual(cc.judge(crew({"lead": "working"}, records={"lead": rec("done")}), {})["state"], "running")
+        self.assertEqual(cc.judge(crew({"lead": "idle"}, records={"lead": rec("started")}), {})["agents"]["lead"]["state"], "idle")
+
+    def test_done_agents_with_others_never_started_is_not_all_done(self):
+        self.assertEqual(cc.judge(crew({"lead": "idle", "later": ""}, records={"lead": rec("done")}), {})["state"], "stopped")
+
+    def test_new_recent_old(self):
+        for days, want in ((0.1, "new"), (3, "recent"), (8, "old")):
+            r = cc.judge(crew({"lead": "idle"}, records={"lead": rec("done", days), "_crew": rec("finished", days)}), {})
+            self.assertEqual((r["state"], r["freshness"], r["needs_attention"]), ("finished", want, []))
+        self.assertEqual(cc.judge(crew({"lead": "working"}, records={"lead": rec("done", 30)}), {})["freshness"], "now")
+
+
+class ManyMachines(Base):
+    """Two stand-in machines, each with its own home folder, and one that does not answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = self.fleet("a,b,c"); self.f.known["older"] = dict(path="~/elsewhere", lead="boss")
+        for m in "ab":
+            d = self.tmp / m / "crewcall-runs/one"; (d / "tabs").mkdir(parents=True); (d / "crew.ini").write_text("[crew]\nname = one\n[agent lead]\n[agent w]\n")
+            fake = self.tmp / m / "cmux"; fake.write_text(FAKE + ""); fake.chmod(0o755)
+            for n, where in (("lead", "a"), ("w", "b")): (d / "tabs" / n).write_text(tab(n, machine=where)[0][0])
+        e = self.tmp / "a/elsewhere/tabs"; e.mkdir(parents=True); (e / "boss").write_text("boss a S-9 workspace:3 2026-01-01T00:00Z")
+
+        def shell(fleet, m, me, command, data=None, timeout=40):
+            if m == "c": return subprocess.CompletedProcess([], 255, b"", b"no route")
+            env = {**os.environ, "HOME": str(self.tmp / m)}
+            return subprocess.run(["/bin/sh", "-c", command], input=data or b"", capture_output=True, env=env)
+        p = mock.patch.object(cc, "shell", shell); p.start(); self.addCleanup(p.stop)
+        self.env = mock.patch.dict(os.environ, {"CREWCALL_CMUX_BIN": str(self.screen("busy esc to interrupt"))}); self.env.start(); self.addCleanup(self.env.stop)
+        mock.patch.object(cc, "user_fleet", lambda: self.f).start(); self.addCleanup(mock.patch.stopall)
+
+    def screen(self, words):
+        p = self.tmp / "screen"; p.write_text(f"#!/bin/sh\necho \"$@\" >> {self.tmp}/asked\necho '{words}'\n"); p.chmod(0o755); return p
+
+    def files(self):
+        return {str(p): p.read_bytes() for p in self.tmp.rglob("*") if p.is_file() and p.name != "asked"}
+
+    def test_one_crew_on_two_machines_the_old_tab_format_and_a_silent_machine(self):
+        before = self.files(); found, silent = cc.scan(self.f)
+        self.assertEqual(set(found), {"one", "older"}); self.assertEqual(silent, {"c": "no route"})
+        one, older = cc.judge(found["one"], silent), cc.judge(found["older"], silent)
+        self.assertEqual({n: (x["machine"], x["state"]) for n, x in one["agents"].items()}, {"lead": ("a", "working"), "w": ("b", "working")})
+        self.assertEqual((older["lead"], older["lead_state"], older["complete"]), ("boss", "working", False))
+        asked = (self.tmp / "asked").read_text(); self.assertEqual({l.split()[0] for l in asked.splitlines()}, {"read-screen"})
+        self.assertEqual(self.files(), before)
+
+    def test_records_reach_every_machine_and_the_lead_closes_last(self):
+        ns = cc.argparse.Namespace
+        with self.assertRaises(cc.Problem): cc.cmd_done(ns(name="w", note="", dropped=False, crew="one"))
+        with self.assertRaises(cc.Problem): cc.cmd_rest(ns(names=["w"], until="2020-01-01T00:00Z", reason="x", crew="one"))
+        with self.assertRaises(cc.Problem): cc.cmd_done(ns(name="nobody", note="see log", dropped=False, crew="one"))
+        cc.cmd_done(ns(name="w", note="it's in $HOME/log; rm", dropped=False, crew="one"))
+        for m in "ab": self.assertIn("it's in $HOME/log; rm", (self.tmp / m / "crewcall-runs/one/records/w").read_text())
+        found, _ = cc.scan(self.f); self.assertEqual(len(found["one"]["news"]), 1)
+        with self.assertRaises(cc.Problem) as e: cc.cmd_close(ns(note="all checked", crew="one"))
+        self.assertIn("c did not answer", str(e.exception))
+        del self.f.machines["c"]; cc.cmd_close(ns(note="all checked", crew="one"))
+        self.assertEqual(cc.judge(cc.scan(self.f)[0]["one"], {})["state"], "finished")
+
+    def test_read_and_tell_from_anywhere_also_in_the_old_format(self):
+        ns = cc.argparse.Namespace
+        cc.cmd_tell(ns(name="boss", text="it's $HOME", crew="older")); cc.cmd_tell(ns(name="w", text="hello", crew="one"))
+        asked = (self.tmp / "asked").read_text(); self.assertIn("--surface S-9 --paste -- [message from someone on", asked); self.assertIn("it's $HOME", asked); self.assertIn("--surface S-w", asked)
+        with mock.patch("builtins.print") as out: cc.cmd_read(ns(name="w", crew="one"))
+        out.assert_called_with("busy esc to interrupt")
+        with self.assertRaises(cc.Problem): cc.cmd_tell(ns(name="nobody", text="x", crew="one"))
+
+    def test_close_refuses_while_someone_is_not_done(self):
+        del self.f.machines["c"]
+        with self.assertRaises(cc.Problem) as e: cc.cmd_close(cc.argparse.Namespace(note="all checked", crew="one"))
+        self.assertIn("w", str(e.exception))
 
 
 if __name__ == "__main__":
