@@ -214,5 +214,23 @@ class ManyMachines(Base):
         self.assertIn("w", str(e.exception))
 
 
+class KeepsUp(unittest.TestCase):
+    def test_a_crew_folder_takes_over_a_newer_installed_copy_and_not_an_older_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            home, crew = pathlib.Path(d, "home"), pathlib.Path(d, "crew")
+            installed = home / ".local/share/crewcall-skill/crewcall.py"
+            installed.parent.mkdir(parents=True); crew.mkdir()
+            (crew / "crewcall").write_text(cc.RUNNER); (crew / "crewcall").chmod(0o755)
+            (crew / "crewcall.py").write_text("print('folder')")
+            run = lambda: subprocess.run([crew / "crewcall"], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(run(), "folder")
+            installed.write_text("print('installed')")
+            os.utime(installed, (1, 1))
+            self.assertEqual(run(), "folder")
+            os.utime(installed, (time.time() + 60,) * 2)
+            self.assertEqual(run(), "installed")
+            self.assertEqual(sorted(p.name for p in crew.iterdir()), ["crewcall", "crewcall.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

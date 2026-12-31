@@ -7,6 +7,17 @@ import argparse, base64, configparser, datetime, hashlib, json, os, pathlib, re,
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
+# The command inside a crew's folder. It takes over a newer installed copy first,
+# so a crew that started earlier also gets the commands added since.
+RUNNER = '''#!/bin/sh
+d=$(cd "$(dirname "$0")" && pwd)
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+n="$HOME/.local/share/crewcall-skill/crewcall.py"
+if [ "$n" -nt "$d/crewcall.py" ] && ! cmp -s "$n" "$d/crewcall.py"; then
+  cp "$n" "$d/.crewcall.$$" && mv "$d/.crewcall.$$" "$d/crewcall.py"
+fi
+exec python3 -I "$d/crewcall.py" "$@"
+'''
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 CMUX = {"cmux-nightly": ("/Applications/cmux NIGHTLY.app/Contents/Resources/bin/cmux", ["/tmp/cmux-nightly.sock"]),
         "cmux": ("/Applications/cmux.app/Contents/Resources/bin/cmux",
@@ -392,7 +403,7 @@ def cmd_sync(a, quiet=False):
     tmp = pathlib.Path(__import__("tempfile").mkdtemp(prefix="crewcall-"))
     slim.write(tmp / "fleet.ini")
     shutil.copy(HERE / "crewcall.py", tmp / "crewcall.py")
-    (tmp / "crewcall").write_text('#!/bin/sh\nd=$(cd "$(dirname "$0")" && pwd)\nPATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\nexec python3 -I "$d/crewcall.py" "$@"\n')
+    (tmp / "crewcall").write_text(RUNNER)
     os.chmod(tmp / "crewcall", 0o755)
     shutil.copy(crew.dir / "placement.ini", tmp / "placement.ini")
     files = [str(r) for r in crew.files()]
