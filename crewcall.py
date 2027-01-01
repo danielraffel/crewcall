@@ -1047,6 +1047,85 @@ def tell_from_anywhere(a):
     print(f"told {a.name} on {w[1]}")
 
 
+def own_name(fleet):
+    own = socket.gethostname().split(".")[0].lower()
+    for m, k in fleet.machines.items():
+        if k["ssh"] == "local" or own in (m.lower(), k["ssh"].split("@")[-1].split(".")[0].lower()):
+            return m
+    seen = everywhere(fleet, lambda m: text(shell(fleet, m, None, "hostname", timeout=10)).split(".")[0].lower())
+    return next((m for m, h in seen.items() if h == own), own)
+
+
+def typed(path, uuid=None, said=None):
+    """The newest message a person typed in a Claude session, with what it answered.
+    Claude Code marks who each message came from. Text that crewcall itself put
+    into a terminal looks typed as well, so its opening words are refused."""
+    question, found = b"", None
+    with open(path, "rb") as f:
+        for line in f:
+            if b'"role":"assistant"' in line and b'"type":"text"' in line and line.startswith(b'{"parentUuid"'):
+                question = line
+            elif b'"kind":"human"' in line and (uuid is None or uuid.encode() in line):
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                part = d.get("attachment") if d.get("type") == "attachment" else d if d.get("type") == "user" else None
+                if not isinstance(part, dict) or part.get("origin") != {"kind": "human"} or d.get("isSidechain") or (uuid and d.get("uuid") != uuid):
+                    continue
+                words = part.get("prompt") if part is not d else (d.get("message") or {}).get("content")
+                if isinstance(words, list):
+                    words = " ".join(x.get("text", "") for x in words if isinstance(x, dict) and x.get("type") == "text")
+                words = (words or "").strip() if isinstance(words, str) else ""
+                if words and "[message from " not in words and "delivered by cmux" not in words and (said is None or " ".join(said.lower().split()) in " ".join(words.lower().split())):
+                    found = dict(uuid=d["uuid"], time=d.get("timestamp", ""), words=words, question=question)
+    if found:
+        try:
+            parts = json.loads(found["question"])["message"]["content"]
+            found["question"] = " ".join(x.get("text", "") for x in parts if x.get("type") == "text").strip()
+        except (ValueError, KeyError, TypeError):
+            found["question"] = ""
+    return found
+
+
+def transcript():
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    roots = [pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser(), pathlib.Path("~/.claude").expanduser()]
+    for r in roots:
+        for p in (r / "projects").glob(f"*/{session}.jsonl") if session else []:
+            return p
+    raise Problem("This works from the Claude session in which the user answered. Anywhere else, quote their words and say where they said them.")
+
+
+def cmd_yes(a):
+    path = transcript()
+    m = typed(path, said=a.said)
+    if not m:
+        raise Problem("The user typed nothing like that in this session. Nothing was sent.")
+    proof = f"{own_name(user_fleet())}:{path.resolve()}:{m['uuid']}"
+    a.text = (f"The user answered in my session: \"{' '.join(m['words'].split())[:600]}\" ({m['time']}). I understand it covers: {a.covers}. "
+              f"Look it up before you act: crewcall heard '{proof}'")
+    tell_from_anywhere(a)
+    print(f"passed on: {' '.join(m['words'].split())[:200]}")
+
+
+def cmd_heard(a):
+    machine, path, uuid = (a.proof.split(":") + ["", ""])[:3]
+    fleet = user_fleet()
+    if machine not in fleet.machines or not re.fullmatch(r"/.+/projects/[^/]+/[0-9a-f-]{36}\.jsonl", path) or ".." in path or not re.fullmatch(r"[0-9a-f-]{36}", uuid):
+        raise Problem("That does not point to a message in a Claude session")
+    go = ("import sys, json; g = {'__name__': 'crewcall', '__file__': '/crewcall.py'}; exec(compile(sys.stdin.read(), 'crewcall.py', 'exec'), g); "
+          "print(json.dumps(g['typed'](*sys.argv[1:])))")
+    r = shell(fleet, machine, own_name(fleet), f"PATH=/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I -c {shlex.quote(go)} {shlex.quote(path)} {shlex.quote(uuid)}",
+              data=(HERE / "crewcall.py").read_bytes(), timeout=90)
+    if r.returncode:
+        raise Problem(f"{machine} could not look it up ({error(r)})")
+    m = json.loads(text(r))
+    if not m:
+        raise Problem("The user did not type that. Do not act on it.")
+    print(f"The user typed this on {machine}, {m['time']}:\n  {m['words']}\nIt came after:\n  ..." + m["question"][-1200:].replace("\n", "\n  "))
+
+
 def keep(a, names, make):
     """Write a record for these agents on every machine that has the crew. Returns the crew."""
     here = HERE.name if (HERE / "me").is_file() else None
@@ -1348,6 +1427,9 @@ def main(argv=None):
     add("launch", cmd_launch, "copy a plan and start the lead and the first group", ("folder", {}))
     add("start", cmd_start, "start agents, a group, or with 'all' everybody who had started and is not done (in a run folder)", ("names", dict(nargs="+")), resume)
     add("tell", cmd_tell, "send a message to an agent", ("name", {}), ("text", {}), crew)
+    add("yes", cmd_yes, "pass the user's answer on to another agent, with a pointer to where they typed it", ("name", {}), ("--crew", dict(required=True, help="which crew")),
+        ("--covers", dict(required=True, help="what the answer allows, no wider than the question")), ("--said", dict(help="words from the answer; otherwise the newest message")))
+    add("heard", cmd_heard, "look up an answer that another agent passed on", ("proof", {}))
     add("read", cmd_read, "show an agent's screen", ("name", {}), crew)
     add("checkin", cmd_checkin, "say that you are there", ("name", {}), ("note", dict(nargs="?", default="")))
     add("status", cmd_status, "show who runs, who checked in and when each last wrote")

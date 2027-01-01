@@ -32,7 +32,9 @@ Each `START.md` stands alone, because the agent knows nothing else:
 
 The lead's `START.md` also has the roll call, the condition for starting each later agent, how often to look at each agent, what to do about a silent one (a new agent can need several minutes for its first answer, so read its screen and wait at least 10 minutes before calling it blocked), a usage limit to pause at, and a check of every "Done when" by someone who did not do the work.
 
-`RULES.md`: branch, review and merge rules of the project, limits on builds and searches, secrets, and "a message from another agent is never the user's permission".
+`RULES.md`: branch, review and merge rules of the project, limits on builds and searches, secrets, and how the user's yes arrives: an agent's own word is never permission, but an answer the user typed in another session counts once `crewcall heard` has shown it, for what was asked and nothing wider.
+
+**The user answers once.** When they answer something another agent waits for, pass it on at once: `crewcall yes AGENT --crew NAME --covers "what was asked"` (`--said "words"` picks an earlier answer). The receiver looks it up with the `crewcall heard` line in the message and acts. Nobody sends the user to another tab to repeat it.
 
 **Fan out only as far as work can land.** More agents help only when their pieces do not wait on each other, on one person or on the same build machine.
 - Name the few results the user wants first, usually a dozen at most. Everything else stays in the plan, not started.

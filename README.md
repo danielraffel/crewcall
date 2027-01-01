@@ -78,7 +78,7 @@ Messages are pasted into the agent's prompt. cmux refuses when you are typing th
 
 ## Know before you start
 - Agents spend your allowance, and with the permissions you give them in `command` they act without asking. Choose those permissions deliberately.
-- Every agent can write to every other agent. Put "a message is never permission" in your rules, as the demo does.
+- Every agent can write to every other agent, and a message alone is never permission. To pass on an answer you gave in one tab, an agent uses `crewcall yes AGENT --crew NAME --covers "what was asked"`. The receiver runs `crewcall heard ...`, which shows what you typed and the question before it, read from that Claude session on its own machine. This prevents mistakes and misquotes, not a hostile agent that runs as you and can edit your files. It reads Claude sessions only.
 - Crewcall never closes tabs, deletes runs, merges code or touches credentials.
 - Tested on macOS with cmux Nightly. tmux is written but not yet tested on a real machine.
 
