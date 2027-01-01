@@ -1,6 +1,6 @@
 ---
 name: crewcall
-description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, or asks from any machine which crews are running, who leads them, how far they are, what is finished, or to check in on, message or continue one.
+description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, or asks where work went after a handoff, who has it now or what the tabs are called, or asks from any machine which crews are running, who leads them, how far they are, what is finished, or to check in on, message or continue one.
 ---
 
 # Crewcall
@@ -8,6 +8,8 @@ description: Turn an ambitious goal into written plans, one per coding agent, th
 In this file `crewcall` means `python3 crewcall.py` in the folder that holds this file.
 
 **Asked only how things stand?** Run `crewcall crews`, then `crewcall crews NAME` for detail and `crewcall news` for what was reported lately. This works on any machine of the fleet and changes nothing. Say what is running now, who leads it, what is new, and what needs the user; mention old crews only by number. If a machine did not answer, say so. To check in on an agent: `crewcall read AGENT --crew NAME`. Send it something with `crewcall tell AGENT "text" --crew NAME` only when the user wants that. "idle and did not say why" means nobody recorded a reason, not that the work is done.
+
+**Asked where something went, or who has it?** Run `crewcall where WORDS` with the words of the question, or `crewcall where` for the full list. Answer with the tab title, the short name, the machine and the lead to talk to. When work is handed from a session to a crew, put `from = that session, date` and `about = one sentence` under `[crew]` in `crew.ini`, and end with this list.
 
 You are the planner. You write the plan, launch the crew, prove that it runs, then leave the daily running to the lead agent.
 

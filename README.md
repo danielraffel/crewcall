@@ -37,6 +37,8 @@ Put the same `fleet.ini` and this folder on each machine. Then you, or any agent
 |---|---|
 | `crewcall crews` | every crew on every machine: who leads it, who works, what needs somebody |
 | `crewcall crews NAME` | each agent of one crew |
+| `crewcall where` | where work went: every crew, what its tabs are called and what each agent does |
+| `crewcall where stuck note` | who has the work that these words describe, and how to ask them |
 | `crewcall news` | what agents reported in the last 24 hours (`--hours 168` for a week) |
 | `crewcall read AGENT --crew NAME` | that agent's screen |
 | `crewcall tell AGENT "text" --crew NAME` | a message to that agent |

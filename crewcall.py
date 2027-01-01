@@ -604,6 +604,11 @@ for name, d in places:
     c = dict(known=name, path=d.rstrip("/"), ini=read(os.path.join(d, "crew.ini")), agents=read(os.path.join(d, "agents.tsv")), board=when(os.path.join(d, "BOARD.md")), news=read(os.path.join(d, "news.log")).splitlines()[-500:], status={}, screens={})
     for kind in ("tabs", "checkins", "records"):
         c[kind] = {os.path.basename(p): read(p).strip() for p in glob.glob(os.path.join(d, kind, "*")) if os.path.isfile(p)}
+    c["goals"] = {}
+    for p in glob.glob(os.path.join(d, "*", "START.md")) if a.get("goals") else ():
+        t = re.sub(r"[*`_]{2}|[`]", "", read(p)[:20000])
+        m = re.search(r"(?im)^(?:#+[ \t]*)?(?:\d+\.[ \t]*)?Goal\b[ \t]*:?[ \t]*\n*(.+)", t) or re.search(r"(?m)^(?!#|-|Name:|You run on|You are )(\S.*)", t)
+        c["goals"][os.path.basename(os.path.dirname(p))] = dict(goal=m.group(1).strip()[:400] if m else "", text=t)
     for p in glob.glob(os.path.join(d, "*", "STATUS.md")): c["status"][os.path.basename(os.path.dirname(p))] = when(p)
     for n, line in c["tabs"].items():
         w = line.split()
@@ -654,13 +659,13 @@ def on_screen(s):
     return "idle"
 
 
-def scan(fleet, only=None, screens=True):
+def scan(fleet, only=None, screens=True, goals=False):
     """Ask every machine once. Returns the crews by name and the machines that did not answer."""
     own = socket.gethostname().split(".")[0].lower()
     path = "PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I - "
 
     def look(n):
-        ask = dict(root=fleet.root, known={k: v["path"] for k, v in fleet.known.items()}, me=n, only=only, screens=screens, cmux=CMUX, bin=os.environ.get("CREWCALL_CMUX_BIN"))
+        ask = dict(goals=goals, root=fleet.root, known={k: v["path"] for k, v in fleet.known.items()}, me=n, only=only, screens=screens, cmux=CMUX, bin=os.environ.get("CREWCALL_CMUX_BIN"))
         me = n if fleet.machines[n]["ssh"].split("@")[-1].split(".")[0].lower() == own else None
         r = shell(fleet, n, me, path + shlex.quote(json.dumps(ask)), data=SCAN.encode(), timeout=60)
         try:
@@ -682,12 +687,15 @@ def scan(fleet, only=None, screens=True):
                 except configparser.Error:
                     pass
             name = c["known"] or head.get("name") or os.path.basename(c["path"])
-            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set()))
+            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set(), goals={}, about="", **{"from": ""}))
             k["machines"][m] = c["path"]
             k["board"] = max(k["board"], c["board"])
             k["news"].update(c["news"])
+            k["goals"].update(c.get("goals", {}))
+            for x in ("about", "from"):
+                k[x] = head.get(x) or k[x]
             rows = [l.split("\t") for l in c["agents"].splitlines() if l.strip() and l[0] != "#"]
-            for n, title in {**{r[0]: r[2] if len(r) > 2 else r[0] for r in rows}, **head.get("agents", {}), **{t: t for t in c["tabs"]}}.items():
+            for n, title in {**{t: t for t in c["tabs"]}, **{r[0]: r[2] if len(r) > 2 else r[0] for r in rows}, **head.get("agents", {})}.items():
                 if k["agents"].get(n, n) == n:
                     k["agents"][n] = title
             for kind in ("tabs", "checkins", "records"):
@@ -810,6 +818,52 @@ def cmd_crews(a):
     if a.check:
         return 11 if silent else 10 if any(c["needs_attention"] for c in crews if c["freshness"] != "old") else 0
     return 0
+
+
+def cmd_where(a):
+    """Where work went: each crew, what its tabs are called and what each agent does. Words narrow it down."""
+    found, silent = scan(user_fleet(), a.crew, goals=True)
+    words = [w.lower() for w in a.words]
+    rows = []
+    for name, k in found.items():
+        j = judge(k, silent, old=OLD)
+        if j["freshness"] == "old" and not (a.all or a.crew):
+            continue
+        agents = []
+        for n, title in k["agents"].items():
+            g = k["goals"].get(n, {})
+            short = " ".join((name, n, title, g.get("goal", ""), k["about"])).lower()
+            if all(w in short for w in words):
+                rank = 2
+            elif all(w in short or w in g.get("text", "").lower() for w in words):
+                rank = 1
+            else:
+                continue
+            x = j["agents"][n]
+            agents.append(dict(name=n, title=title, machine=x["machine"], state=x["state"], goal=g.get("goal", ""), rank=rank, lead=n == k["lead"],
+                               tell=f'crewcall tell {n} "..." --crew {name}', read=f"crewcall read {n} --crew {name}"))
+        if agents:
+            agents.sort(key=lambda x: (-x["rank"], not x["lead"]))
+            rows.append(dict(crew=name, state=j["state"], about=k["about"], handed_over_from=k["from"], lead=k["lead"], lead_title=k["agents"].get(k["lead"], k["lead"]),
+                             last_active_minutes=j["last_active_minutes"], agents=agents))
+    rows.sort(key=lambda r: (-max(x["rank"] for x in r["agents"]), r["last_active_minutes"] if r["last_active_minutes"] is not None else 1 << 30))
+    if a.json:
+        print(json.dumps(dict(schema=SCHEMA, at=stamp(), complete=not silent, unreachable=silent, crews=rows), indent=1))
+        return
+    for r in rows:
+        print(f"{r['crew']}: {r['state']}. Talk to {r['lead_title']} ({r['lead']})." + (f" {r['about']}" if r["about"] else "") + (f" Handed over from {r['handed_over_from']}." if r["handed_over_from"] else ""))
+        for x in r["agents"]:
+            print(f"  {x['title']}" + (f" ({x['name']})" if x["name"] != x["title"] else "") + f" on {x['machine'] or 'no machine yet'}, {x['state']}")
+            if x["goal"]:
+                print(f"      {x['goal'] if len(x['goal']) <= 160 else x['goal'][:157].rstrip() + '...'}")
+        print()
+    if rows:
+        r = rows[0]
+        print(f'Ask one: crewcall tell {r["agents"][0]["name"]} "..." --crew {r["crew"]}')
+    else:
+        print("Nobody found" + (f" for: {' '.join(a.words)}" if words else "") + ". Add --all to look in old crews too." * (not a.all))
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so this list may be incomplete")
 
 
 def cmd_news(a):
@@ -967,6 +1021,8 @@ def main(argv=None):
     add("crews", cmd_crews, "show every crew on every machine, its lead and what needs somebody", ("name", dict(nargs="?")), ("--json", dict(action="store_true")),
         ("--all", dict(action="store_true", help="also show old crews")), ("--old-after", dict(type=float, default=OLD, metavar="DAYS")),
         ("--check", dict(action="store_true", help="exit 10 when something needs somebody, 11 when a machine did not answer")))
+    add("where", cmd_where, "where work went: the crews, the names of their tabs and what each agent does", ("words", dict(nargs="*", help="what you are looking for, such as: stuck note")),
+        ("--crew", dict(help="only this crew")), ("--all", dict(action="store_true", help="also look in old crews")), ("--json", dict(action="store_true")))
     add("news", cmd_news, "what agents reported lately, from every crew", ("name", dict(nargs="?")), ("--hours", dict(type=float, default=24)), ("--json", dict(action="store_true")))
     add("done", cmd_done, "say that an agent's work is proven", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), crew)
     add("rest", cmd_rest, "say that agents pause on purpose, and until when", ("names", dict(nargs="+")), ("--until", dict(required=True)), ("--reason", dict(required=True)), crew)

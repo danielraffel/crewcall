@@ -200,6 +200,24 @@ class ManyMachines(Base):
         del self.f.machines["c"]; cc.cmd_close(ns(note="all checked", crew="one"))
         self.assertEqual(cc.judge(cc.scan(self.f)[0]["one"], {})["state"], "finished")
 
+    def test_where_shows_names_and_goals_and_finds_work_by_words(self):
+        d = self.tmp / "a/crewcall-runs/one"
+        (d / "crew.ini").write_text("[crew]\nname = one\nfrom = the long session\n[agent lead]\ntitle = The boss\n[agent w]\ntitle = Stuck notes\n[agent late]\n")
+        for n, t in (("lead", "# x\n**Goal:** everything lands.\nsee the hanging sound list\n"), ("w", "# x\n**Name:** `w`\n\n## 1. Goal\nNo note hangs.\n\nmore\n"), ("late", "# x\nName: late\nIt waits.\n")):
+            (d / n).mkdir(); (d / n / "START.md").write_text(t)
+        before = self.files()
+
+        def where(*words, **more):
+            with mock.patch("builtins.print") as out: cc.cmd_where(cc.argparse.Namespace(**{**dict(words=list(words), crew=None, all=True, json=False), **more}))
+            return "\n".join(" ".join(map(str, c.args)) for c in out.call_args_list)
+        t = where(crew="one")
+        for x in ("Talk to The boss (lead).", "Handed over from the long session.", "Stuck notes (w) on b, working", "No note hangs.", "everything lands.", "late on no machine yet, not started", "It waits.", "c did not answer"): self.assertIn(x, t)
+        t = where("NOTE", "hangs"); self.assertIn("Stuck notes", t); self.assertNotIn("The boss (lead) on", t); self.assertIn('crewcall tell w "..." --crew one', t)
+        self.assertIn("The boss (lead) on", where("hanging"))
+        self.assertIn("Nobody found for: violin", where("violin"))
+        c = json.loads(where("stuck", json=True))["crews"][0]; self.assertEqual((c["handed_over_from"], c["agents"][0]["title"], c["agents"][0]["machine"]), ("the long session", "Stuck notes", "b"))
+        self.assertEqual(self.files(), before)
+
     def test_read_and_tell_from_anywhere_also_in_the_old_format(self):
         ns = cc.argparse.Namespace
         cc.cmd_tell(ns(name="boss", text="it's $HOME", crew="older")); cc.cmd_tell(ns(name="w", text="hello", crew="one"))
