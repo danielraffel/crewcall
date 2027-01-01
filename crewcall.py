@@ -32,6 +32,9 @@ PROMPT = ("You are the {name} agent in the {crew} crew. Read START.md in this fo
 os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
 
 
+SAVED = "RESUME.md"     # the page that marks a saved copy and tells a newcomer how to go on
+
+
 class Problem(Exception):
     pass
 
@@ -59,6 +62,8 @@ class Fleet:
         self.root = env.get("CREWCALL_ROOT") or f.get("root", "~/crewcall-runs")
         self.tabs = env.get("CREWCALL_TABS") or f.get("tabs", "auto")
         self.command = env.get("CREWCALL_COMMAND") or f.get("command", "codex {prompt}")
+        self.save_to = env.get("CREWCALL_SAVE_TO") or f.get("save_to", "")      # a git repository for plans and progress
+        self.save_in = env.get("CREWCALL_SAVE_IN") or f.get("save_in", "crews")
         self.resume = env.get("CREWCALL_RESUME") or f.get("resume", "codex resume --last")
         self.machines, self.known = {}, {}
         for s in c.sections():
@@ -86,7 +91,7 @@ class Fleet:
 
     def write(self, path):
         c = configparser.ConfigParser(interpolation=None)
-        c["fleet"] = dict(name=self.name, root=self.root, tabs=self.tabs, command=self.command, resume=self.resume)
+        c["fleet"] = dict(name=self.name, root=self.root, tabs=self.tabs, command=self.command, resume=self.resume, save_to=self.save_to, save_in=self.save_in)
         for n, m in self.machines.items():
             c[f"machine {n}"] = {k: str(v) for k, v in m.items()}
         with open(path, "w") as f:
@@ -122,12 +127,12 @@ class Crew:
             raise Problem("RULES.md is missing")
 
     def files(self):
-        keep = []
+        keep, live = [], () if (self.dir / SAVED).exists() else ("STATUS.md", "BOARD.md", "NOTES.md", "FOR-YOU.md")
         for p in sorted(self.dir.rglob("*")):
             r = p.relative_to(self.dir)
-            if p.is_symlink() or not p.is_file() or r.parts[0] in ("tabs", "checkins", "records", "me", "fleet.ini", "crewcall", "crewcall.py", "placement.ini", "news.log"):
+            if p.is_symlink() or not p.is_file() or r.parts[0] in ("tabs", "checkins", "records", "me", "fleet.ini", "crewcall", "crewcall.py", "placement.ini", "news.log", SAVED):
                 continue
-            if any(x.startswith(".") or x == "__pycache__" for x in r.parts) or r.name in ("STATUS.md", "BOARD.md", "NOTES.md", "FOR-YOU.md"):
+            if any(x.startswith(".") or x == "__pycache__" for x in r.parts) or r.name in live:
                 continue
             keep.append(r)
         return keep
@@ -392,6 +397,11 @@ def cmd_sync(a, quiet=False):
     if me is None and len(fleet.machines) == 1 and next(iter(fleet.machines.values()))["ssh"] == "local":
         me = next(iter(fleet.machines))
     where = place(fleet, crew, seen, earlier(fleet, crew))
+    if (crew.dir / SAVED).exists():           # progress in a saved copy may be older than a run that still exists
+        target = quoted_home(fleet.root.rstrip("/") + "/" + crew.name)
+        old = [n for n, r in everywhere(fleet, lambda n: shell(fleet, n, me, f"test ! -e {target}/crew.ini", timeout=15)).items() if r.returncode == 1]
+        if old:
+            raise Problem(f"{crew.name} still exists on {', '.join(old)}. Continue it there with ./crewcall start --resume NAME instead of starting a second one.")
     c = configparser.ConfigParser(interpolation=None)
     c.optionxform = str
     c["placement"] = where
@@ -565,6 +575,11 @@ def cmd_status(a):
             if run.placement.get(n) == m:
                 ages[n] = when
     print(f"{run.crew.name} on {run.fleet.name}")
+    try:
+        p = json.loads(note_file(run.crew.name).read_text())
+        print(f"  {'NOT saved' if p['error'] else 'last saved'} {p['at']} {p['error']}".rstrip())
+    except (OSError, ValueError, KeyError):
+        pass
     for n, x in run.crew.agents.items():
         t, c = run.dir / "tabs" / n, run.dir / "checkins" / n
         note = c.read_text().strip().split(" ", 3) if c.exists() else None
@@ -998,6 +1013,210 @@ def cmd_close(a):
     print(f"{k['name'] if k else a.crew} is finished. {a.note}")
 
 
+# ---- a saved copy in a repository -------------------------------------------------------------------------
+
+# Runs on each machine of a crew and only reads: the plan and the written progress, never programs, pictures or logs.
+GATHER = r"""
+import glob, json, os, re, sys
+a = json.loads(sys.argv[1]); d = os.path.expanduser(a["path"]); out, left = {}, []
+secret = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(gh[pousr]_|github_pat_|sk-[A-Za-z]*-?|xox[bp]-|npm_|AKIA)[A-Za-z0-9_-]{16,}")
+for g in ["*.md", "crew.ini", "placement.ini"] + [n + "/*.md" for n in a["folders"]]:
+    for p in sorted(glob.glob(os.path.join(d, g))):
+        r = os.path.relpath(p, d)
+        if os.path.islink(p) or os.path.islink(os.path.dirname(p)) or not os.path.isfile(p): continue
+        if os.path.getsize(p) > 1 << 20: left.append(r + " (over 1 MB)"); continue
+        t = open(p, errors="replace").read()
+        if secret.search(t): left.append(r + " (looks like it holds a key)"); continue
+        out[r] = [os.path.getmtime(p), t]
+print(json.dumps([out, left]))
+"""
+
+
+def notebook(fleet):
+    """Our own small checkout of the repository that keeps plans and progress. Nobody works in it by hand."""
+    if not fleet.save_to:
+        raise Problem("Set save_to = GIT-ADDRESS under [fleet] in fleet.ini first; choose a private repository")
+    d = pathlib.Path("~/.local/share/crewcall/saved").expanduser() / hashlib.sha256(fleet.save_to.encode()).hexdigest()[:12]
+    if not (d / ".git").exists():
+        d.parent.mkdir(parents=True, exist_ok=True)
+        git(None, "clone", "-q", "--depth=1", "--filter=blob:none", "--no-checkout", fleet.save_to, str(d))
+        git(d, "sparse-checkout", "set", fleet.save_in)
+        if git(d, "branch", "-r"):
+            git(d, "checkout", "-q")
+    return d
+
+
+def git(d, *args):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")}
+    r = subprocess.run(["git", *(["-C", str(d)] if d else []), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=180)
+    if r.returncode:
+        raise Problem(f"git {args[0]}: {error(r)}")
+    return text(r)
+
+
+def fresh(d):
+    git(d, "fetch", "-q", "--depth=1", "origin")
+    if git(d, "branch", "-r"):
+        git(d, "reset", "-q", "--hard", "@{u}")
+
+
+def resume_page(k, files, planned):
+    """What a newcomer needs, made from what the agents wrote themselves."""
+    lead, line = k["lead"], lambda t, n=300: " ".join(t.split())[:n]
+    out = [f"# {k['name']}", "", *([k["about"], ""] if k["about"] else []),
+           *([f"Handed over from {k['from']}.", ""] if k["from"] else []),
+           ("**Planned, not started yet.**" if planned else f"**State:** {k['records']['_crew']['state'] + '. ' + k['records']['_crew']['note'] if '_crew' in k['records'] else 'started'}.") + f" The lead is {k['agents'].get(lead, lead)} (`{lead}`).", "",
+           "## Pick it up", "",
+           f"1. Is it still running? `crewcall crews {k['name']}`. If so, talk to the lead: `crewcall tell {lead} \"...\" --crew {k['name']}`. Never start a second one beside it.",
+           "2. Read " + ", ".join(f"[{f}]({f})" for f in ("STATE.md", "BOARD.md", "QUESTIONS.md", f"{lead}/STATUS.md", f"{lead}/START.md", "RULES.md") if f in files) + ". Then the START.md and STATUS.md of the agent you take over.",
+           "3. Check in the projects themselves what has landed since; these notes may be a little behind.",
+           *(["4. Start it: `crewcall launch` with this folder, once the user wants it to start."] if planned else
+             [f"4. Continue an agent that stopped, on {', '.join(f'{m} in `{p}`' for m, p in k['machines'].items())}: `./crewcall start --resume NAME`.",
+              "5. If that folder is gone: `crewcall launch` with a copy of this folder. Everybody then starts from the STATUS.md saved here."]),
+           "", "## Who does what", "", "| Tab | Name | Last said | Goal | Notes |", "|---|---|---|---|---|"]
+    for n, title in sorted(k["agents"].items(), key=lambda x: x[0] != lead):
+        r = k["records"].get(n, {})
+        said = f"{r['state']} {r['at'][:16]}Z" + (f", until {r['until']}" if r.get("until") else "") + (f": {line(r['note'])}" if r.get("note") else "") if r else "not started"
+        row = [title, f"`{n}`", said, line(k["goals"].get(n, {}).get("goal", ""), 200), " ".join(f"[{f[:-3].lower()}]({n}/{f})" for f in ("START.md", "STATUS.md") if f"{n}/{f}" in files)]
+        out.append("| " + " | ".join(c.replace("|", "/") for c in row) + " |")
+    return "\n".join(out) + "\n\nMade by `crewcall save`; do not edit this page, it is written again.\n"
+
+
+def save(fleet, name, folder=None):
+    """Copy a crew's plan and progress into the repository. Returns (what happened, what was left out)."""
+    if folder:
+        crew = Crew(folder)
+        name, head = crew.name, dict(ini(crew.dir / "crew.ini")["crew"])
+        k = dict(name=name, lead=crew.lead, about=head.get("about", ""), machines={"here": str(crew.dir)}, records={}, goals={}, agents={n: x["title"] for n, x in crew.agents.items()}, **{"from": head.get("from", "")})
+        for n in crew.agents:
+            m = re.search(r"(?im)^(?:#+[ \t]*)?(?:\d+\.[ \t]*)?Goal\b[ \t]*:?[ \t]*\n*(.+)", (crew.dir / n / "START.md").read_text(errors="replace").replace("**", ""))
+            k["goals"][n] = dict(goal=m.group(1) if m else "")
+        silent, run = {}, {"here": None}
+    else:
+        found, silent = scan(fleet, name, screens=False, goals=True)
+        if name not in found:
+            raise Problem(f"No crew called {name}" + (f"; {', '.join(silent)} did not answer" if silent else ""))
+        k = found[name]
+        own = socket.gethostname().split(".")[0].lower()
+        run = {m: m if fleet.machines[m]["ssh"].split("@")[-1].split(".")[0].lower() == own else None for m in k["machines"]}
+    if not NAME.match(name):
+        raise Problem(f"Crew name '{name}' cannot be a folder name")
+    files, left, lost = {}, [], list(silent)
+    for m, me in run.items():
+        ask = shlex.quote(json.dumps(dict(path=k["machines"][m], folders=[*k["agents"], "notes"])))
+        f = Fleet.__new__(Fleet) if folder else fleet
+        if folder:
+            f.machines = {"here": dict(ssh="local")}
+        r = shell(f, m, me, f"PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I - {ask}", data=GATHER.encode(), timeout=60)
+        if r.returncode:
+            lost.append(m)
+            continue
+        got, skipped = json.loads(text(r))
+        left += skipped
+        for n, (at, t) in got.items():
+            if n != SAVED and (n not in files or at > files[n][0]):      # the newest copy of a file wins
+                files[n] = (at, t)
+    if not files:
+        raise Problem("Nothing could be read, so nothing was saved")
+    files = {n: t for n, (_, t) in files.items()}
+    files[SAVED] = resume_page(k, files, bool(folder))
+    d = notebook(fleet)
+    for i in range(4):
+        fresh(d)
+        top = d / fleet.save_in / name
+        was = re.search(r"(?m)^Saved (\S+)\.$", (top / SAVED).read_text()) if (top / SAVED).exists() else None
+        if folder and (top / SAVED).exists() and "**Planned, not started yet.**" not in (top / SAVED).read_text():
+            raise Problem(f"{name} was already started; save it with --crew {name}, or give the new plan another name")
+        if top.exists() and not lost:      # a file that is gone everywhere goes here too; git keeps the old ones
+            for p in top.rglob("*"):
+                if p.is_file() and str(p.relative_to(top)) not in files and not any(x.startswith(str(p.relative_to(top))) for x in left):
+                    p.unlink()
+        for n, t in files.items():
+            (top / n).parent.mkdir(parents=True, exist_ok=True)
+            (top / n).write_text(t + (f"Saved {was.group(1) if was else stamp()}.\n" if n == SAVED else ""))
+        rows = []
+        for p in sorted((d / fleet.save_in).glob("*/" + SAVED)):
+            about = next((l for l in p.read_text().splitlines()[2:] if l.strip()), "")
+            rows.append(f"- [{p.parent.name}]({p.parent.name}/{SAVED}): {about}")
+        (d / fleet.save_in / "README.md").write_text("# Crews\n\nPlans and progress, saved by crewcall. Open a crew's page to see who has what and how to go on.\n\n" + "\n".join(rows) + "\n")
+        git(d, "add", "-A", "--", fleet.save_in)
+        if not git(d, "status", "--porcelain", "--", fleet.save_in):
+            return "nothing new", left, lost
+        (top / SAVED).write_text(files[SAVED] + f"Saved {stamp()}.\n")      # the time alone is no reason to save
+        git(d, "add", "-A", "--", fleet.save_in)
+        git(d, "commit", "-q", "-m", f"Save {name}: plan and progress [skip ci]")
+        try:
+            git(d, "push", "-q", "origin", "HEAD")
+            return "saved", left, lost
+        except Problem:      # somebody else pushed first: take theirs and write ours again
+            if i == 3:
+                raise
+            time.sleep(1 + i)
+
+
+def note_file(name):
+    return pathlib.Path("~/.local/share/crewcall").expanduser() / f"save-{name}.json"
+
+
+def cmd_save(a):
+    here = Crew(HERE).name if (HERE / "me").is_file() else None
+    if not a.folder and not (a.crew or here):
+        raise Problem("Say what to save: a plan folder, or --crew NAME")
+    fleet, name = user_fleet(), a.crew or (None if a.folder else here)
+    p = note_file(name or "plan")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.parent / "save.lock", "w") as lock:
+        __import__("fcntl").flock(lock, 2)       # one at a time on this machine; they share a checkout
+        try:
+            what, left, lost = save(fleet, name, a.folder)
+        except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as e:
+            p.write_text(json.dumps(dict(at=stamp(), error=str(e))))
+            raise Problem(f"Not saved. {e}")
+        p.write_text(json.dumps(dict(at=stamp(), error="")))
+    print(f"{name or Crew(a.folder).name}: {what}, in {fleet.save_in}/{name or Crew(a.folder).name} of {fleet.save_to}")
+    for x in left:
+        print(f"left out: {x}")
+    for m in lost:
+        print(f"{m} did not answer; its newest notes are not in it")
+
+
+def save_soon(name, minutes=30):
+    """Save in the background, at most once in a while, so that nobody has to remember it."""
+    try:
+        p = note_file(name)
+        if not user_fleet().save_to or (p.exists() and time.time() - p.stat().st_mtime < minutes * 60):
+            return
+        p.parent.mkdir(parents=True, exist_ok=True)
+        old = p.read_text() if p.exists() else "{}"
+        p.write_text(old)
+        subprocess.Popen([sys.executable, "-I", str(HERE / "crewcall.py"), "save", "--crew", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (Problem, OSError):
+        pass
+
+
+def cmd_resume(a):
+    """Everything a newcomer needs to go on with a crew, from the repository, and whether it still runs."""
+    fleet = user_fleet()
+    d = notebook(fleet)
+    fresh(d)
+    top = d / fleet.save_in
+    names = [p.parent.name for p in sorted(top.glob("*/" + SAVED))]
+    if a.name not in names:
+        if a.name:
+            raise Problem(f"No saved crew called {a.name}. Saved: {', '.join(names) or 'none'}")
+        return print((top / "README.md").read_text() if names else "No crew has been saved yet")
+    print((top / a.name / SAVED).read_text())
+    print(f"Read the files in {top / a.name}; do not edit them there.")
+    found, silent = scan(fleet, a.name)
+    if a.name in found:
+        j = judge(found[a.name], silent)
+        print(f"Live now: {j['state']}. " + ", ".join(f"{n} {x['state']}" for n, x in j["agents"].items()))
+    else:
+        print("Live now: not found on any machine that answered")
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so it may still run there")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="crewcall", description=__doc__.splitlines()[0])
     s = p.add_subparsers(dest="cmd", required=True)
@@ -1027,12 +1246,17 @@ def main(argv=None):
     add("done", cmd_done, "say that an agent's work is proven", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), crew)
     add("rest", cmd_rest, "say that agents pause on purpose, and until when", ("names", dict(nargs="+")), ("--until", dict(required=True)), ("--reason", dict(required=True)), crew)
     add("close", cmd_close, "the lead ends the crew once everybody is done", ("note", {}), crew)
+    add("save", cmd_save, "copy a plan, or a crew's plan and progress, into the repository", ("folder", dict(nargs="?", help="a plan that has not been launched")), crew)
+    add("resume", cmd_resume, "what somebody needs to pick a crew up; without a name, the saved crews", ("name", dict(nargs="?")))
     add("_open", cmd_open, None, ("name", {}), resume)
     add("_run", cmd_run, None, ("name", {}), resume)
     add("_send", cmd_send, None, ("name", {}), ("data", {}))
     a = p.parse_args(argv)
     try:
         code = a.fn(a)
+        if a.cmd in ("checkin", "tell", "start", "rest", "done", "close", "sync", "launch"):
+            crew = getattr(a, "crew", None) or (Crew(a.folder) if a.cmd in ("sync", "launch") else Crew(HERE)).name
+            save_soon(crew, 0 if a.cmd in ("done", "close", "sync", "launch") else 30)
         return code if isinstance(code, int) else 0
     except (Problem, subprocess.TimeoutExpired) as e:
         print(f"crewcall: {e}", file=sys.stderr)

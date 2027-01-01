@@ -250,5 +250,72 @@ class KeepsUp(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in crew.iterdir()), ["crewcall", "crewcall.py"])
 
 
+
+class Saving(Base):
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.tmp / "r.git")], check=True)
+        os.environ.update(CREWCALL_SAVE_TO=str(self.tmp / "r.git"), CREWCALL_ROOT=str(self.tmp / "runs"), CREWCALL_MACHINES="here=local",
+                          GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.run_dir = self.tmp / "runs/plan"
+        for n in ("lead", "a"):
+            (self.run_dir / n).mkdir(parents=True)
+            (self.run_dir / n / "START.md").write_text("**Goal:** build " + n)
+        (self.run_dir / "RULES.md").write_text("r")
+        (self.run_dir / "crew.ini").write_text("[crew]\nname = plan\nabout = A test\n[agent lead]\n[agent a]\ntitle = Able\n")
+        (self.run_dir / "a/STATUS.md").write_text("half way")
+        (self.run_dir / "a/STATUS.md.png").write_text("no")
+
+    def show(self, f):
+        return subprocess.run(["git", "-C", str(self.tmp / "r.git"), "show", "main:crews/plan/" + f], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+
+    def test_plan_and_progress_are_saved_and_updated(self):
+        self.assertEqual(cc.save(cc.user_fleet(), "plan")[0], "saved")
+        self.assertEqual(self.show("a/STATUS.md"), "half way")
+        self.assertIn("build a", self.show("RESUME.md")); self.assertIn("A test", self.show("RESUME.md"))
+        self.assertEqual(self.show("a/STATUS.md.png"), "")
+        self.assertEqual(cc.save(cc.user_fleet(), "plan")[0], "nothing new")
+        (self.run_dir / "a/STATUS.md").write_text("done"); (self.run_dir / "RULES.md").write_text("new rule")
+        self.assertEqual(cc.save(cc.user_fleet(), "plan")[0], "saved")
+        self.assertEqual((self.show("a/STATUS.md"), self.show("RULES.md")), ("done", "new rule"))
+
+    def test_a_key_is_left_out(self):
+        (self.run_dir / "a/NOTES.md").write_text("ghp_" + "a" * 36)
+        self.assertEqual(len(cc.save(cc.user_fleet(), "plan")[1]), 1)
+        self.assertEqual(self.show("a/NOTES.md"), "")
+
+    def test_two_machines_saving_at_once_lose_nothing(self):
+        cc.save(cc.user_fleet(), "plan")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "r.git"), str(other)], check=True)
+        real, done = cc.git, []
+        def racing(d, *args):
+            if args[0] == "push" and not done:
+                done.append(1); (other / "theirs").write_text("x")
+                for c in (["add", "."], ["commit", "-qm", "x"], ["push", "-q"]): subprocess.run(["git", "-C", str(other), *c], check=True)
+            return real(d, *args)
+        (self.run_dir / "a/STATUS.md").write_text("later")
+        with mock.patch.object(cc, "git", racing): self.assertEqual(cc.save(cc.user_fleet(), "plan")[0], "saved")
+        self.assertEqual(self.show("a/STATUS.md"), "later")
+        self.assertIn("theirs", subprocess.run(["git", "-C", str(self.tmp / "r.git"), "ls-tree", "--name-only", "main"], stdout=subprocess.PIPE).stdout.decode())
+
+    def test_plan_before_launch_and_not_over_a_started_crew(self):
+        c = self.crew({"lead": "any"})
+        self.assertEqual(cc.save(cc.user_fleet(), None, str(c.dir))[0], "saved")
+        self.assertIn("Planned, not started", self.show("RESUME.md"))
+        cc.save(cc.user_fleet(), "plan")
+        with self.assertRaises(cc.Problem): cc.save(cc.user_fleet(), None, str(c.dir))
+
+    def test_saved_copy_brings_progress_but_never_a_second_crew(self):
+        cc.save(cc.user_fleet(), "plan")
+        copy = next((self.tmp / ".local/share/crewcall/saved").glob("*/crews/plan"))
+        self.assertIn("a/STATUS.md", [str(f) for f in cc.Crew(copy).files()])
+        go = cc.argparse.Namespace(folder=str(copy))
+        with self.assertRaisesRegex(cc.Problem, "still exists"): cc.cmd_sync(go, True)
+        shutil.move(self.run_dir, self.tmp / "gone")
+        cc.cmd_sync(go, True)
+        self.assertEqual((self.run_dir / "a/STATUS.md").read_text(), "half way")
+
+
 if __name__ == "__main__":
     unittest.main()

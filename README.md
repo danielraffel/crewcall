@@ -27,6 +27,7 @@ Each can be set in `fleet.ini` or for one run in the environment.
 | `CREWCALL_COMMAND` | how an agent starts, with `{prompt} {name} {crew} {model} {effort}` |
 | `CREWCALL_RESUME` | how an agent continues |
 | `CREWCALL_TABS` | `auto`, `cmux`, `cmux-nightly` or `tmux` |
+| `CREWCALL_SAVE_TO`, `CREWCALL_SAVE_IN` | the repository for plans and progress, and the folder in it (`crews`) |
 | `CREWCALL_ROOT` | where runs are kept, `~/crewcall-runs` by default |
 | `CREWCALL_CONFIG` | another `fleet.ini` |
 
@@ -53,7 +54,19 @@ An empty prompt does not say why it is empty, so agents say it themselves:
 
 Outside a run folder add `--crew NAME`. A crew that lives somewhere else can be listed too, with `[crew NAME]`, `path =` and `lead =` in `fleet.ini`.
 
-**For other tools:** `crewcall crews --json` has `schema`, `complete`, and for each crew `state`, `freshness`, `lead_state` and `needs_attention`. `--check` exits 0 when all is well, 10 when a crew that is not old needs somebody and 11 when a machine did not answer. Looking never writes or sends anything.
+## Hand over and pick up again
+Plans and progress are also kept in a git repository, so that work survives a closed tab or a lost machine. Set `save_to` under `[fleet]` to a **private** repository that every machine can push to.
+
+| Command | What it does |
+|---|---|
+| `crewcall save FOLDER` | keep a plan that has not been launched |
+| `crewcall save --crew NAME` | keep a crew's plan and progress now |
+| `crewcall resume` | the saved crews |
+| `crewcall resume NAME` | the plan, who has what, what each said last, whether it still runs and how to go on |
+
+A running crew also saves itself when agents check in, write to each other, rest or finish, at most every half hour. Each crew gets a folder with its Markdown files, `crew.ini` and a page called `RESUME.md`. Programs, pictures and logs stay out, and a file that looks as if it holds a key is skipped and named. `./crewcall status` says when it was last saved, or why not. `crewcall launch` with a saved folder brings a lost crew back with its progress, and refuses while the old one still exists.
+
+**For other tools:** `crewcall crews --json` has `schema`, `complete`, and for each crew `state`, `freshness`, `lead_state` and `needs_attention`. `--check` exits 0 when all is well, 10 when a crew that is not old needs somebody and 11 when a machine did not answer. Looking never changes a crew or sends anything.
 
 ## In a run
 `./crewcall status`, `tell NAME "text"`, `read NAME`, `start NAME`, `start --resume NAME`, `checkin NAME "note"`.

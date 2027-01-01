@@ -1,6 +1,6 @@
 ---
 name: crewcall
-description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, or asks where work went after a handoff, who has it now or what the tabs are called, or asks from any machine which crews are running, who leads them, how far they are, what is finished, or to check in on, message or continue one.
+description: Turn an ambitious goal into written plans, one per coding agent, then start those agents on the available machines, keep them in touch and check that the work gets done. Use when the user asks for a project plan to be split among agents, wants a crew, fleet or orchestrator, wants to hand work off or pick it up again, asks what was being worked on, or asks where work went after a handoff, who has it now or what the tabs are called, or asks from any machine which crews are running, who leads them, how far they are, what is finished, or to check in on, message or continue one.
 ---
 
 # Crewcall
@@ -11,10 +11,14 @@ In this file `crewcall` means `python3 crewcall.py` in the folder that holds thi
 
 **Asked where something went, or who has it?** Run `crewcall where WORDS` with the words of the question, or `crewcall where` for the full list. Answer with the tab title, the short name, the machine and the lead to talk to. When work is handed from a session to a crew, put `from = that session, date` and `about = one sentence` under `[crew]` in `crew.ini`, and end with this list.
 
+**Asked to pick something up, or unsure what was being worked on?** Run `crewcall resume` for the saved crews and `crewcall resume NAME` for one. It shows the plan, who has what, what each said last, whether it still runs and how to go on. Read the files it names before you do anything. If it still runs, join through the lead; never start a second one.
+
+**A plan or a handoff lives in the repository, not in a chat.** As soon as a plan exists, also for one agent, run `crewcall save FOLDER`. After launch the crew saves itself whenever agents check in, write to each other, rest or finish, at most every half hour. Run `crewcall save --crew NAME` after an important decision and before you end a session. Change a running plan in the run folder's own files (START.md, STATE.md, BOARD.md); the saved copy follows. Never edit the saved copy.
+
 You are the planner. You write the plan, launch the crew, prove that it runs, then leave the daily running to the lead agent.
 
 ## 1. Write the plan
-Make a folder with `crew.ini`, `RULES.md` and `NAME/START.md` for each agent. Copy the shape of `examples/demo`. Publish it where the project keeps its plans before you launch.
+Make a folder with `crew.ini`, `RULES.md` and `NAME/START.md` for each agent. Copy the shape of `examples/demo`. Run `crewcall save FOLDER` before you launch.
 
 Each `START.md` stands alone, because the agent knows nothing else:
 - **Goal** in two sentences, and what the user gets from it.
