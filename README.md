@@ -44,7 +44,7 @@ Put the same `fleet.ini` and this folder on each machine. Then you, or any agent
 | `crewcall read AGENT --crew NAME` | that agent's screen |
 | `crewcall tell AGENT "text" --crew NAME` | a message to that agent |
 
-**Following up:** `crewcall nudge` looks for agents that stopped without saying why, whose rest has ended, or that have been busy for three hours without writing any progress. It only shows what it would do; `--send` does it. The agent is reminded three times, half an hour apart, then its lead three times, then you once, through the `notify` command in `fleet.ini`. It never types into a tab that shows a question. Run it every 15 minutes from launchd or cron on one machine that is always on. Reminders make agents work, so they use allowance.
+**Following up:** `crewcall nudge` looks for agents that stopped without saying why, whose rest has ended, or that have been busy for three hours without writing any progress. It only shows what it would do; `--send` does it. The agent is reminded three times, half an hour apart, then its lead three times, then you once, through the `notify` command in `fleet.ini`. It never types into a tab that shows a question. With `revive = yes` under `[crew]` in `crew.ini`, a crew whose tabs are all gone, as after a restart, is opened again. Run it every 15 minutes from launchd or cron on one machine that is always on. Reminders make agents work, so they use allowance.
 
 Crews are listed as running now, new (last 24 hours), recent (last 7 days) or old. Old ones are only counted until you add `--all`; `--old-after DAYS` moves the line. A machine that does not answer is named, so a short list is never mistaken for a complete one.
 

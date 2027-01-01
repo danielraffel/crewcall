@@ -1,4 +1,4 @@
-import importlib.util, json, os, pathlib, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, importlib.util, io, json, os, pathlib, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("crewcall", ROOT / "crewcall.py")
@@ -344,6 +344,18 @@ class Nudging(Base):
     def test_old_and_finished_crews_are_left_alone(self):
         for k, v in (("freshness", "old"), ("state", "finished")):
             self.assertEqual(cc.nudge_steps([dict(self.crews(lead="idle")[0], **{k: v})], {}, 1e6)[0], [])
+
+    def test_a_crew_that_vanished_is_opened_again_once_or_the_user_hears_it(self):
+        os.environ["CREWCALL_MACHINES"] = "a=local"
+        gone = dict(text=None, error="Surface not found", machine="a")
+        for revive, want in (("yes", 1), ("", 0)):
+            k = {**crew({"lead": "idle", "b": "idle"}, records={"lead": rec("started")}), "revive": revive}; k["screens"] = {n: gone for n in k["screens"]}
+            did, out = [], io.StringIO()
+            (self.tmp / ".local/share/crewcall/nudged.json").unlink(missing_ok=True)
+            with mock.patch.object(cc, "scan", lambda *x, **y: ({"c": k}, {})), mock.patch.object(cc, "shell", lambda f, m, me, c, **y: did.append(c) or subprocess.CompletedProcess([], 0, b"ok", b"")), contextlib.redirect_stdout(out):
+                for _ in range(2): cc.cmd_nudge(cc.argparse.Namespace(names=["c"], send=True))
+            self.assertEqual(len(did), want)
+            if not want: self.assertIn("c / the user", out.getvalue())
 
     def test_all_means_started_and_not_done_lead_first(self):
         c = self.crew({n: "here" for n in ("a", "b", "lead", "z")})

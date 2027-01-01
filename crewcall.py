@@ -707,12 +707,12 @@ def scan(fleet, only=None, screens=True, goals=False):
                 except configparser.Error:
                     pass
             name = c["known"] or head.get("name") or os.path.basename(c["path"])
-            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set(), goals={}, about="", **{"from": ""}))
+            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set(), goals={}, about="", revive="", **{"from": ""}))
             k["machines"][m] = c["path"]
             k["board"] = max(k["board"], c["board"])
             k["news"].update(c["news"])
             k["goals"].update(c.get("goals", {}))
-            for x in ("about", "from"):
+            for x in ("about", "from", "revive"):
                 k[x] = head.get(x) or k[x]
             rows = [l.split("\t") for l in c["agents"].splitlines() if l.strip() and l[0] != "#"]
             for n, title in {**{t: t for t in c["tabs"]}, **{r[0]: r[2] if len(r) > 2 else r[0] for r in rows}, **head.get("agents", {})}.items():
@@ -853,7 +853,7 @@ def nudge_steps(crews, before, t):
     """Who has to hear what now. First the agent itself, then its lead, then the user. Pure, so that it can be tested."""
     out, after = [], {}
     for c in crews:
-        if c["freshness"] == "old" or c["state"] in ("finished", "stopped"):
+        if c["freshness"] == "old" or c["state"] == "finished":
             continue
         for p in c["problems"]:
             n, key = p["agent"], f"{c['name']}/{p['agent']}/{p['kind']}"
@@ -872,7 +872,7 @@ def nudge_steps(crews, before, t):
                 to = "the user"
                 b = dict(b, told=2 * GIVE_UP)
             after[key] = dict(told=b["told"] + 1, at=t)
-            out.append(dict(crew=c["name"], to=to, about=n, text=p["text"]))
+            out.append(dict(crew=c["name"], to=to, about=n, text=p["text"], key=key))
     return out, after
 
 
@@ -886,7 +886,24 @@ def cmd_nudge(a):
         before = json.loads(p.read_text())
     except (OSError, ValueError):
         before = {}
+    revived = {}
+    for c in crews:      # every tab is gone, as after a restart: open the crew again, if its crew.ini says revive = yes
+        k, mark = found[c["name"]], c["name"] + "/_revive"
+        if c["state"] != "stopped" or k["revive"] != "yes" or silent or time.time() - before.get(mark, dict(at=0))["at"] < 3 * 3600:
+            continue
+        m = k["tabs"][c["lead"]][0].split()[1] if c["lead"] in k["tabs"] else next(iter(k["machines"]))
+        print(f"{'opening' if a.send else 'would open'} {c['name']} again on {m}")
+        revived[mark] = dict(told=0, at=time.time())
+        if a.send:
+            own = socket.gethostname().split(".")[0].lower()
+            me = m if fleet.machines[m]["ssh"].split("@")[-1].split(".")[0].lower() == own else None
+            r = shell(fleet, m, me, f"cd {quoted_home(k['machines'][m])} && ./crewcall start --resume all", timeout=600)
+            print("  " + (text(r) if r.returncode == 0 else "failed: " + error(r)).replace("\n", "\n  "))
+            if r.returncode == 0:
+                c["problems"] = []
+    revived.update({k: v for k, v in before.items() if k.endswith("/_revive") and k not in revived})
     steps, after = nudge_steps(crews, before, time.time())
+    after.update(revived)
     groups = {}
     for s in steps:
         groups.setdefault((s["crew"], s["to"]), []).append(s)
@@ -911,6 +928,8 @@ def cmd_nudge(a):
                     subprocess.run([w.replace("{text}", line) for w in shlex.split(fleet.notify)], stdin=subprocess.DEVNULL, timeout=30, check=True)
             except (Problem, OSError, subprocess.SubprocessError) as e:
                 print(f"  not delivered: {e}")
+                if to == "the user":      # the last step must arrive, so try it again next time
+                    after.update({s["key"]: dict(after[s["key"]], told=2 * GIVE_UP, at=0) for s in what})
     if a.send:
         p.parent.mkdir(parents=True, exist_ok=True)
         keep_old = {k: v for k, v in before.items() if silent or (a.names and k.split("/")[0] not in a.names)}
