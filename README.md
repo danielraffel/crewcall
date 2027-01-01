@@ -44,6 +44,8 @@ Put the same `fleet.ini` and this folder on each machine. Then you, or any agent
 | `crewcall read AGENT --crew NAME` | that agent's screen |
 | `crewcall tell AGENT "text" --crew NAME` | a message to that agent |
 
+**Following up:** `crewcall nudge` looks for agents that stopped without saying why, whose rest has ended, or that have been busy for three hours without writing any progress. It only shows what it would do; `--send` does it. The agent is reminded three times, half an hour apart, then its lead three times, then you once, through the `notify` command in `fleet.ini`. It never types into a tab that shows a question. Run it every 15 minutes from launchd or cron on one machine that is always on. Reminders make agents work, so they use allowance.
+
 Crews are listed as running now, new (last 24 hours), recent (last 7 days) or old. Old ones are only counted until you add `--all`; `--old-after DAYS` moves the line. A machine that does not answer is named, so a short list is never mistaken for a complete one.
 
 An empty prompt does not say why it is empty, so agents say it themselves:
@@ -69,7 +71,7 @@ A running crew also saves itself when agents check in, write to each other, rest
 **For other tools:** `crewcall crews --json` has `schema`, `complete`, and for each crew `state`, `freshness`, `lead_state` and `needs_attention`. `--check` exits 0 when all is well, 10 when a crew that is not old needs somebody and 11 when a machine did not answer. Looking never changes a crew or sends anything.
 
 ## In a run
-`./crewcall status`, `tell NAME "text"`, `read NAME`, `start NAME`, `start --resume NAME`, `checkin NAME "note"`.
+`./crewcall status`, `tell NAME "text"`, `read NAME`, `start NAME`, `start --resume NAME`, `start --resume all` after a restart, `checkin NAME "note"`.
 
 Messages are pasted into the agent's prompt. cmux refuses when you are typing there; tmux cannot tell, so don't leave a half-written prompt in a tmux tab.
 

@@ -317,5 +317,50 @@ class Saving(Base):
         self.assertEqual((self.run_dir / "a/STATUS.md").read_text(), "half way")
 
 
+
+class Nudging(Base):
+    def crews(self, **states):
+        return [dict(name="c", freshness="now", state="running", lead="lead", agents={n: dict(state=x) for n, x in states.items()},
+                     problems=[dict(agent=n, kind=x, text=f"{n} {x}") for n, x in states.items() if x not in ("working", "resting")])]
+
+    def test_agent_first_then_lead_then_user_then_quiet(self):
+        seen, before, t = [], {}, 1e6
+        for _ in range(9):
+            steps, before = cc.nudge_steps(self.crews(lead="working", a="idle"), before, t)
+            seen += [s["to"] for s in steps]; t += 1801
+        self.assertEqual(seen, ["a"] * 3 + ["lead"] * 3 + ["the user"])
+
+    def test_not_twice_within_half_an_hour_and_afresh_once_solved(self):
+        _, b = cc.nudge_steps(self.crews(lead="working", a="idle"), {}, 1e6)
+        self.assertEqual(cc.nudge_steps(self.crews(lead="working", a="idle"), b, 1e6 + 60)[0], [])
+        _, b = cc.nudge_steps(self.crews(lead="working", a="working"), b, 1e6 + 120)
+        self.assertEqual(b, {})
+
+    def test_a_dialog_is_never_answered(self):
+        for x in ("question", "limit", "closed"):
+            self.assertEqual([s["to"] for s in cc.nudge_steps(self.crews(lead="working", a=x), {}, 1e6)[0]], ["lead"])
+            self.assertEqual([s["to"] for s in cc.nudge_steps(self.crews(lead=x), {}, 1e6)[0]], ["the user"])
+
+    def test_old_and_finished_crews_are_left_alone(self):
+        for k, v in (("freshness", "old"), ("state", "finished")):
+            self.assertEqual(cc.nudge_steps([dict(self.crews(lead="idle")[0], **{k: v})], {}, 1e6)[0], [])
+
+    def test_all_means_started_and_not_done_lead_first(self):
+        c = self.crew({n: "here" for n in ("a", "b", "lead", "z")})
+        for d in ("tabs", "records"): (c.dir / d).mkdir()
+        for n in ("a", "b", "lead"): (c.dir / "tabs" / n).write_text("x")
+        (c.dir / "records/b").write_text(cc.record("done", "b"))
+        opened = []
+        run = mock.Mock(crew=c, dir=c.dir, placement=dict.fromkeys(c.agents, "here"))
+        run.there = lambda m, cmd, n, *x, **k: opened.append(n) or subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(cc, "Run", lambda: run): cc.cmd_start(cc.argparse.Namespace(names=["all"], resume=True))
+        self.assertEqual(opened, ["lead", "a"])
+
+    def test_busy_without_progress_is_noticed(self):
+        for minutes, want in ((cc.STALE + 5, ["stale"]), (20, [])):
+            r = cc.judge(crew({"lead": "working"}, status={"lead": {"a": time.time() - minutes * 60}}), {})
+            self.assertEqual([x["kind"] for x in r["problems"]], want)
+
+
 if __name__ == "__main__":
     unittest.main()

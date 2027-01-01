@@ -64,6 +64,7 @@ class Fleet:
         self.command = env.get("CREWCALL_COMMAND") or f.get("command", "codex {prompt}")
         self.save_to = env.get("CREWCALL_SAVE_TO") or f.get("save_to", "")      # a git repository for plans and progress
         self.save_in = env.get("CREWCALL_SAVE_IN") or f.get("save_in", "crews")
+        self.notify = f.get("notify", "")       # a command that shows {text} to the user
         self.resume = env.get("CREWCALL_RESUME") or f.get("resume", "codex resume --last")
         self.machines, self.known = {}, {}
         for s in c.sections():
@@ -456,6 +457,9 @@ def cmd_launch(a):
 def cmd_start(a):
     run = Run()
     names = [n for n, x in run.crew.agents.items() if x["group"] == a.names[0]] if len(a.names) == 1 and a.names[0] not in run.crew.agents else a.names
+    if a.names == ["all"]:
+        ended = lambda n: (run.dir / "records" / n).exists() and json.loads((run.dir / "records" / n).read_text())["state"] in ("done", "dropped")
+        names = [n for n in sorted(run.crew.agents, key=lambda n: n != run.crew.lead) if (run.dir / "tabs" / n).exists() and not ended(n)]
     if not names:
         raise Problem(f"No agent or group called {a.names[0]}")
     failed = []
@@ -637,6 +641,7 @@ print(json.dumps(out))
 IDLE = 10          # minutes an agent may sit at an empty prompt before that is worth telling
 OLD = 7            # days without any sign of life, or since it was finished, after which a crew is old
 SCHEMA = 1
+STALE = 180        # minutes an agent may be busy without writing down any progress
 
 
 def stamp(t=None):
@@ -736,7 +741,11 @@ def scan(fleet, only=None, screens=True, goals=False):
 def judge(k, silent, t=None, old=OLD):
     """Turn what was read into one state per agent and one for the crew, with whatever needs somebody."""
     t = t or time.time()
-    agents, need = {}, []
+    agents, need, problems = {}, [], []
+
+    def trouble(n, kind, words):
+        need.append(words)
+        problems.append(dict(agent=n, kind=kind, text=words))
     for n, title in k["agents"].items():
         w = k["tabs"].get(n, ("", ""))[0].split()
         machine = w[1] if len(w) > 1 else ""
@@ -750,23 +759,25 @@ def judge(k, silent, t=None, old=OLD):
         if r.get("state") in ("done", "dropped") and state != "working":
             state = r["state"]
         elif state == "question":
-            need.append(f"{n} is waiting for an answer")
+            trouble(n, "question", f"{n} is waiting for an answer")
         elif state == "limit":
-            need.append(f"{n} hit a usage limit or needs a sign-in")
+            trouble(n, "limit", f"{n} hit a usage limit or needs a sign-in")
         elif until and moment(until) > t and state != "working":
             state = "resting"
         elif until and state != "working":
-            need.append(f"{n}'s rest ended at {until}")
+            trouble(n, "rest " + until, f"{n}'s rest ended at {until}")
         elif state == "idle" and (age is None or age >= IDLE):
-            need.append(f"{n} is idle and did not say why" + (f"; last wrote {ago(age)} ago" if age is not None else ""))
+            trouble(n, "idle", f"{n} is idle and did not say why" + (f"; last wrote {ago(age)} ago" if age is not None else ""))
         elif state == "closed":
-            need.append(f"{n}'s tab can't be found, but its work is not marked done")
+            trouble(n, "closed", f"{n}'s tab can't be found, but its work is not marked done")
+        elif state == "working" and age is not None and age >= STALE:
+            trouble(n, "stale", f"{n} is busy but has written no progress for {ago(age)}")
         agents[n] = dict(title=title, machine=machine, state=state, until=until, note=note, status_age_minutes=age)
     seen = [a["state"] for a in agents.values()]
     end = k["records"].get("_crew", {})
     started = [x for x in seen if x != "not started"]
     if end.get("state") == "finished":
-        state, need = "finished", []
+        state, need, problems = "finished", [], []
     elif "working" in seen:
         state = "running"
     elif not started or all(x in ("closed", "done", "dropped") for x in started):
@@ -783,7 +794,7 @@ def judge(k, silent, t=None, old=OLD):
     last = moment(end["at"]) if state == "finished" else max(signs, default=0)
     days = (t - last) / 86400
     fresh = "now" if state == "running" else "new" if days < 1 else "recent" if days < old else "old"
-    return dict(name=k["name"], state=state, freshness=fresh, last_active=stamp(datetime.datetime.fromtimestamp(last, datetime.timezone.utc)) if last else None, last_active_minutes=int((t - last) / 60) if last else None, lead=k["lead"], lead_state=agents.get(k["lead"], {}).get("state", "none"), counts=count, note=end.get("note", ""), needs_attention=need, agents=agents,
+    return dict(name=k["name"], state=state, freshness=fresh, last_active=stamp(datetime.datetime.fromtimestamp(last, datetime.timezone.utc)) if last else None, last_active_minutes=int((t - last) / 60) if last else None, lead=k["lead"], lead_state=agents.get(k["lead"], {}).get("state", "none"), counts=count, note=end.get("note", ""), needs_attention=need, problems=problems, agents=agents,
                 machines=k["machines"], board_age_minutes=int((t - k["board"]) / 60) if k["board"] else None, complete=not silent)
 
 
@@ -833,6 +844,81 @@ def cmd_crews(a):
     if a.check:
         return 11 if silent else 10 if any(c["needs_attention"] for c in crews if c["freshness"] != "old") else 0
     return 0
+
+
+AGAIN, GIVE_UP = 30, 3      # minutes between two reminders, and how many before it goes one step up
+
+
+def nudge_steps(crews, before, t):
+    """Who has to hear what now. First the agent itself, then its lead, then the user. Pure, so that it can be tested."""
+    out, after = [], {}
+    for c in crews:
+        if c["freshness"] == "old" or c["state"] in ("finished", "stopped"):
+            continue
+        for p in c["problems"]:
+            n, key = p["agent"], f"{c['name']}/{p['agent']}/{p['kind']}"
+            b = before.get(key, dict(told=0, at=0))
+            after[key] = b
+            if t - b["at"] < AGAIN * 60 or b["told"] > 2 * GIVE_UP:
+                continue
+            deaf = p["kind"] in ("question", "limit", "closed")      # a message would not reach it, or would answer a dialog
+            lead = c["lead"]
+            lead_deaf = c["agents"].get(lead, {}).get("state") not in ("working", "idle", "resting")
+            if b["told"] < GIVE_UP and not deaf:
+                to = n
+            elif n != lead and not lead_deaf and b["told"] < 2 * GIVE_UP:
+                to = lead
+            else:
+                to = "the user"
+                b = dict(b, told=2 * GIVE_UP)
+            after[key] = dict(told=b["told"] + 1, at=t)
+            out.append(dict(crew=c["name"], to=to, about=n, text=p["text"]))
+    return out, after
+
+
+def cmd_nudge(a):
+    """Follow up on every crew: remind whoever stopped, then tell the lead, then the user."""
+    fleet = user_fleet()
+    found, silent = scan(fleet, a.names[0] if len(a.names) == 1 else None)
+    crews = [judge(k, silent) for _, k in sorted(found.items()) if not a.names or k["name"] in a.names]
+    p = pathlib.Path("~/.local/share/crewcall/nudged.json").expanduser()
+    try:
+        before = json.loads(p.read_text())
+    except (OSError, ValueError):
+        before = {}
+    steps, after = nudge_steps(crews, before, time.time())
+    groups = {}
+    for s in steps:
+        groups.setdefault((s["crew"], s["to"]), []).append(s)
+    for (crew, to), what in groups.items():
+        own = [s["text"] for s in what if s["about"] == to]
+        others = [s["text"] for s in what if s["about"] != to]
+        words = []
+        if own:
+            words.append("; ".join(own) + f". Go on with the next step that is not blocked; every hold and limit still applies. If nothing is left, run crewcall done {to} 'where the proof is'. If you must wait, run crewcall rest {to} with an end time and what you wait for. Write in STATUS.md what was finished since last time and what comes next.")
+        if others and to != "the user":
+            words.append("These agents did not react to reminders or cannot be reached: " + "; ".join(others) + ". Look at each one: start it again, give it work that is not blocked, or record why it waits. Only what the user alone can decide goes to the user.")
+        if to == "the user":
+            words = [f"{crew}: " + "; ".join(s["text"] for s in what)]
+        line = " ".join(words)
+        print(f"{'told' if a.send else 'would tell'} {crew} / {to}: {line}")
+        if a.send:
+            try:
+                if to != "the user":
+                    os.environ["CREWCALL_FROM"] = "crewcall, an automatic reminder"
+                    tell_from_anywhere(argparse.Namespace(name=to, crew=crew, text=line))
+                elif fleet.notify:
+                    subprocess.run([w.replace("{text}", line) for w in shlex.split(fleet.notify)], stdin=subprocess.DEVNULL, timeout=30, check=True)
+            except (Problem, OSError, subprocess.SubprocessError) as e:
+                print(f"  not delivered: {e}")
+    if a.send:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        keep_old = {k: v for k, v in before.items() if silent or (a.names and k.split("/")[0] not in a.names)}
+        p.write_text(json.dumps({**keep_old, **after}))
+    if not steps:
+        print("Nobody needs a reminder now")
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so crews there were not looked at")
 
 
 def cmd_where(a):
@@ -1070,7 +1156,7 @@ def resume_page(k, files, planned):
            "2. Read " + ", ".join(f"[{f}]({f})" for f in ("STATE.md", "BOARD.md", "QUESTIONS.md", f"{lead}/STATUS.md", f"{lead}/START.md", "RULES.md") if f in files) + ". Then the START.md and STATUS.md of the agent you take over.",
            "3. Check in the projects themselves what has landed since; these notes may be a little behind.",
            *(["4. Start it: `crewcall launch` with this folder, once the user wants it to start."] if planned else
-             [f"4. Continue an agent that stopped, on {', '.join(f'{m} in `{p}`' for m, p in k['machines'].items())}: `./crewcall start --resume NAME`.",
+             [f"4. Continue an agent that stopped, on {', '.join(f'{m} in `{p}`' for m, p in k['machines'].items())}: `./crewcall start --resume NAME`, or `all` after a restart; whoever still runs is left alone.",
               "5. If that folder is gone: `crewcall launch` with a copy of this folder. Everybody then starts from the STATUS.md saved here."]),
            "", "## Who does what", "", "| Tab | Name | Last said | Goal | Notes |", "|---|---|---|---|---|"]
     for n, title in sorted(k["agents"].items(), key=lambda x: x[0] != lead):
@@ -1231,7 +1317,7 @@ def main(argv=None):
     add("plan", cmd_plan, "check a plan folder and show which agent goes where", ("folder", {}))
     add("sync", cmd_sync, "copy a plan to its machines", ("folder", {}))
     add("launch", cmd_launch, "copy a plan and start the lead and the first group", ("folder", {}))
-    add("start", cmd_start, "start agents or a group (in a run folder)", ("names", dict(nargs="+")), resume)
+    add("start", cmd_start, "start agents, a group, or with 'all' everybody who had started and is not done (in a run folder)", ("names", dict(nargs="+")), resume)
     add("tell", cmd_tell, "send a message to an agent", ("name", {}), ("text", {}), crew)
     add("read", cmd_read, "show an agent's screen", ("name", {}), crew)
     add("checkin", cmd_checkin, "say that you are there", ("name", {}), ("note", dict(nargs="?", default="")))
@@ -1245,6 +1331,7 @@ def main(argv=None):
     add("done", cmd_done, "say that an agent's work is proven", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), crew)
     add("rest", cmd_rest, "say that agents pause on purpose, and until when", ("names", dict(nargs="+")), ("--until", dict(required=True)), ("--reason", dict(required=True)), crew)
     add("close", cmd_close, "the lead ends the crew once everybody is done", ("note", {}), crew)
+    add("nudge", cmd_nudge, "follow up on agents that stopped: show who would be reminded, or remind them with --send", ("names", dict(nargs="*", help="only these crews")), ("--send", dict(action="store_true")))
     add("save", cmd_save, "copy a plan, or a crew's plan and progress, into the repository", ("folder", dict(nargs="?", help="a plan that has not been launched")), crew)
     add("resume", cmd_resume, "what somebody needs to pick a crew up; without a name, the saved crews", ("name", dict(nargs="?")))
     add("_open", cmd_open, None, ("name", {}), resume)

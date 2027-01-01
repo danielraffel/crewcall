@@ -5,7 +5,7 @@ description: Turn an ambitious goal into written plans, one per coding agent, th
 
 # Crewcall
 
-In this file `crewcall` means `python3 crewcall.py` in the folder that holds this file.
+In this file `crewcall` means `python3 crewcall.py` in the folder that holds this file. If there is a PRIVATE.md beside it, read that first.
 
 **Asked only how things stand?** Run `crewcall crews`, then `crewcall crews NAME` for detail and `crewcall news` for what was reported lately. This works on any machine of the fleet and changes nothing. Say what is running now, who leads it, what is new, and what needs the user; mention old crews only by number. If a machine did not answer, say so. To check in on an agent: `crewcall read AGENT --crew NAME`. Send it something with `crewcall tell AGENT "text" --crew NAME` only when the user wants that. "idle and did not say why" means nobody recorded a reason, not that the work is done.
 
@@ -54,4 +54,8 @@ Then tell the user: which tabs are on which machine, what starts later and why, 
 ## 4. Later
 Nobody just stops. An agent that is finished runs `done`, one that waits runs `rest` with an end time, and the lead runs `close` after checking every "Done when". A pause to save allowance is a `rest` too: record it for all of them at once and tell the user.
 
-`./crewcall status` gives the state, the lead's `BOARD.md` the detail. `./crewcall start --resume NAME` continues an agent that stopped. A changed plan: edit the plan folder, `crewcall sync FOLDER`, then `./crewcall tell` whoever it concerns. Report what is proven, and say what is not.
+**The lead is judged by what gets finished, not by how busy the crew looks.** In each round it writes at the top of `BOARD.md`: finished since the last round, next result of each agent with a time, and what is blocked by what. An agent whose next step is blocked gets another one that is not. A result that is missed twice means a smaller step, another agent or another machine, not a new date.
+
+`crewcall nudge` shows who stopped without a reason, whose rest has ended and who is busy without writing any progress; `--send` reminds them. It tells the agent three times, half an hour apart, then the lead three times, then the user once. It never types into a tab that shows a question. Run it on a timer only when the user agreed.
+
+`./crewcall status` gives the state, the lead's `BOARD.md` the detail. `./crewcall start --resume NAME` continues an agent that stopped, `./crewcall start --resume all` the whole crew after a restart. A changed plan: edit the plan folder, `crewcall sync FOLDER`, then `./crewcall tell` whoever it concerns. Report what is proven, and say what is not.
