@@ -27,9 +27,12 @@ PROMPT = ("You are the {name} agent in the {crew} crew. Read START.md in this fo
           "First run `../crewcall checkin {name} 'your first step in a few words'` so that the others know you are there. "
           "Then carry out START.md until everything under 'Done when' is proven. Keep STATUS.md in this folder current. "
           "`../crewcall tell NAME 'text'` sends a message to another agent; `../crewcall status` lists everyone. "
-          "Never just stop: when everything is proven run `../crewcall done {name} 'where the proof is'`; when you must wait run "
+          "Never just stop: when everything is proven and has landed run `../crewcall done {name} 'where the proof is'`, and when it is finished but somebody else must review, send or merge it add `--waits-for WHO`; when you must wait run "
           "`../crewcall rest {name} --until TIME --reason 'what you wait for'`.")
 os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+
+
+SAVED = "RESUME.md"     # the page that marks a saved copy and tells a newcomer how to go on
 
 
 class Problem(Exception):
@@ -59,6 +62,9 @@ class Fleet:
         self.root = env.get("CREWCALL_ROOT") or f.get("root", "~/crewcall-runs")
         self.tabs = env.get("CREWCALL_TABS") or f.get("tabs", "auto")
         self.command = env.get("CREWCALL_COMMAND") or f.get("command", "codex {prompt}")
+        self.save_to = env.get("CREWCALL_SAVE_TO") or f.get("save_to", "")      # a git repository for plans and progress
+        self.save_in = env.get("CREWCALL_SAVE_IN") or f.get("save_in", "crews")
+        self.notify = f.get("notify", "")       # a command that shows {text} to the user
         self.resume = env.get("CREWCALL_RESUME") or f.get("resume", "codex resume --last")
         self.machines, self.known = {}, {}
         for s in c.sections():
@@ -86,7 +92,7 @@ class Fleet:
 
     def write(self, path):
         c = configparser.ConfigParser(interpolation=None)
-        c["fleet"] = dict(name=self.name, root=self.root, tabs=self.tabs, command=self.command, resume=self.resume)
+        c["fleet"] = dict(name=self.name, root=self.root, tabs=self.tabs, command=self.command, resume=self.resume, save_to=self.save_to, save_in=self.save_in)
         for n, m in self.machines.items():
             c[f"machine {n}"] = {k: str(v) for k, v in m.items()}
         with open(path, "w") as f:
@@ -122,12 +128,12 @@ class Crew:
             raise Problem("RULES.md is missing")
 
     def files(self):
-        keep = []
+        keep, live = [], () if (self.dir / SAVED).exists() else ("STATUS.md", "BOARD.md", "NOTES.md", "FOR-YOU.md")
         for p in sorted(self.dir.rglob("*")):
             r = p.relative_to(self.dir)
-            if p.is_symlink() or not p.is_file() or r.parts[0] in ("tabs", "checkins", "records", "me", "fleet.ini", "crewcall", "crewcall.py", "placement.ini", "news.log"):
+            if p.is_symlink() or not p.is_file() or r.parts[0] in ("tabs", "checkins", "records", "me", "fleet.ini", "crewcall", "crewcall.py", "placement.ini", "news.log", SAVED):
                 continue
-            if any(x.startswith(".") or x == "__pycache__" for x in r.parts) or r.name in ("STATUS.md", "BOARD.md", "NOTES.md", "FOR-YOU.md"):
+            if any(x.startswith(".") or x == "__pycache__" for x in r.parts) or r.name in live:
                 continue
             keep.append(r)
         return keep
@@ -392,6 +398,11 @@ def cmd_sync(a, quiet=False):
     if me is None and len(fleet.machines) == 1 and next(iter(fleet.machines.values()))["ssh"] == "local":
         me = next(iter(fleet.machines))
     where = place(fleet, crew, seen, earlier(fleet, crew))
+    if (crew.dir / SAVED).exists():           # progress in a saved copy may be older than a run that still exists
+        target = quoted_home(fleet.root.rstrip("/") + "/" + crew.name)
+        old = [n for n, r in everywhere(fleet, lambda n: shell(fleet, n, me, f"test ! -e {target}/crew.ini", timeout=15)).items() if r.returncode == 1]
+        if old:
+            raise Problem(f"{crew.name} still exists on {', '.join(old)}. Continue it there with ./crewcall start --resume NAME instead of starting a second one.")
     c = configparser.ConfigParser(interpolation=None)
     c.optionxform = str
     c["placement"] = where
@@ -446,6 +457,9 @@ def cmd_launch(a):
 def cmd_start(a):
     run = Run()
     names = [n for n, x in run.crew.agents.items() if x["group"] == a.names[0]] if len(a.names) == 1 and a.names[0] not in run.crew.agents else a.names
+    if a.names == ["all"]:
+        ended = lambda n: (run.dir / "records" / n).exists() and json.loads((run.dir / "records" / n).read_text())["state"] in ("done", "dropped")
+        names = [n for n in sorted(run.crew.agents, key=lambda n: n != run.crew.lead) if (run.dir / "tabs" / n).exists() and not ended(n)]
     if not names:
         raise Problem(f"No agent or group called {a.names[0]}")
     failed = []
@@ -565,6 +579,11 @@ def cmd_status(a):
             if run.placement.get(n) == m:
                 ages[n] = when
     print(f"{run.crew.name} on {run.fleet.name}")
+    try:
+        p = json.loads(note_file(run.crew.name).read_text())
+        print(f"  {'NOT saved' if p['error'] else 'last saved'} {p['at']} {p['error']}".rstrip())
+    except (OSError, ValueError, KeyError):
+        pass
     for n, x in run.crew.agents.items():
         t, c = run.dir / "tabs" / n, run.dir / "checkins" / n
         note = c.read_text().strip().split(" ", 3) if c.exists() else None
@@ -604,6 +623,11 @@ for name, d in places:
     c = dict(known=name, path=d.rstrip("/"), ini=read(os.path.join(d, "crew.ini")), agents=read(os.path.join(d, "agents.tsv")), board=when(os.path.join(d, "BOARD.md")), news=read(os.path.join(d, "news.log")).splitlines()[-500:], status={}, screens={})
     for kind in ("tabs", "checkins", "records"):
         c[kind] = {os.path.basename(p): read(p).strip() for p in glob.glob(os.path.join(d, kind, "*")) if os.path.isfile(p)}
+    c["goals"] = {}
+    for p in glob.glob(os.path.join(d, "*", "START.md")) if a.get("goals") else ():
+        t = re.sub(r"[*`_]{2}|[`]", "", read(p)[:20000])
+        m = re.search(r"(?im)^(?:#+[ \t]*)?(?:\d+\.[ \t]*)?Goal\b[ \t]*:?[ \t]*\n*(.+)", t) or re.search(r"(?m)^(?!#|-|Name:|You run on|You are )(\S.*)", t)
+        c["goals"][os.path.basename(os.path.dirname(p))] = dict(goal=m.group(1).strip()[:400] if m else "", text=t)
     for p in glob.glob(os.path.join(d, "*", "STATUS.md")): c["status"][os.path.basename(os.path.dirname(p))] = when(p)
     for n, line in c["tabs"].items():
         w = line.split()
@@ -614,9 +638,11 @@ for name, d in places:
     out.append(c)
 print(json.dumps(out))
 """
+HANDED = 6             # hours that finished work may wait for somebody before its lead hears of it
 IDLE = 10          # minutes an agent may sit at an empty prompt before that is worth telling
 OLD = 7            # days without any sign of life, or since it was finished, after which a crew is old
 SCHEMA = 1
+STALE = 180        # minutes an agent may be busy without writing down any progress
 
 
 def stamp(t=None):
@@ -654,13 +680,13 @@ def on_screen(s):
     return "idle"
 
 
-def scan(fleet, only=None, screens=True):
+def scan(fleet, only=None, screens=True, goals=False):
     """Ask every machine once. Returns the crews by name and the machines that did not answer."""
     own = socket.gethostname().split(".")[0].lower()
     path = "PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I - "
 
     def look(n):
-        ask = dict(root=fleet.root, known={k: v["path"] for k, v in fleet.known.items()}, me=n, only=only, screens=screens, cmux=CMUX, bin=os.environ.get("CREWCALL_CMUX_BIN"))
+        ask = dict(goals=goals, root=fleet.root, known={k: v["path"] for k, v in fleet.known.items()}, me=n, only=only, screens=screens, cmux=CMUX, bin=os.environ.get("CREWCALL_CMUX_BIN"))
         me = n if fleet.machines[n]["ssh"].split("@")[-1].split(".")[0].lower() == own else None
         r = shell(fleet, n, me, path + shlex.quote(json.dumps(ask)), data=SCAN.encode(), timeout=60)
         try:
@@ -682,12 +708,15 @@ def scan(fleet, only=None, screens=True):
                 except configparser.Error:
                     pass
             name = c["known"] or head.get("name") or os.path.basename(c["path"])
-            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set()))
+            k = found.setdefault(name, dict(name=name, lead=head.get("lead") or fleet.known.get(name, {}).get("lead", "lead"), machines={}, agents={}, tabs={}, checkins={}, records={}, status={}, screens={}, board=0, news=set(), goals={}, about="", revive="", **{"from": ""}))
             k["machines"][m] = c["path"]
             k["board"] = max(k["board"], c["board"])
             k["news"].update(c["news"])
+            k["goals"].update(c.get("goals", {}))
+            for x in ("about", "from", "revive"):
+                k[x] = head.get(x) or k[x]
             rows = [l.split("\t") for l in c["agents"].splitlines() if l.strip() and l[0] != "#"]
-            for n, title in {**{r[0]: r[2] if len(r) > 2 else r[0] for r in rows}, **head.get("agents", {}), **{t: t for t in c["tabs"]}}.items():
+            for n, title in {**{t: t for t in c["tabs"]}, **{r[0]: r[2] if len(r) > 2 else r[0] for r in rows}, **head.get("agents", {})}.items():
                 if k["agents"].get(n, n) == n:
                     k["agents"][n] = title
             for kind in ("tabs", "checkins", "records"):
@@ -713,7 +742,11 @@ def scan(fleet, only=None, screens=True):
 def judge(k, silent, t=None, old=OLD):
     """Turn what was read into one state per agent and one for the crew, with whatever needs somebody."""
     t = t or time.time()
-    agents, need = {}, []
+    agents, need, problems = {}, [], []
+
+    def trouble(n, kind, words):
+        need.append(words)
+        problems.append(dict(agent=n, kind=kind, text=words))
     for n, title in k["agents"].items():
         w = k["tabs"].get(n, ("", ""))[0].split()
         machine = w[1] if len(w) > 1 else ""
@@ -726,24 +759,31 @@ def judge(k, silent, t=None, old=OLD):
         until = r.get("until", "") if r.get("state") == "rest" else ""
         if r.get("state") in ("done", "dropped") and state != "working":
             state = r["state"]
+        elif r.get("state") == "handed" and state not in ("working", "question", "limit"):
+            state = "handed over"
+            waited = (t - moment(r["at"])) / 3600
+            if waited >= HANDED:
+                trouble(n, "handed " + r["at"], f"{n} finished {int(waited)} h ago and it has still not landed. {note}")
         elif state == "question":
-            need.append(f"{n} is waiting for an answer")
+            trouble(n, "question", f"{n} is waiting for an answer")
         elif state == "limit":
-            need.append(f"{n} hit a usage limit or needs a sign-in")
+            trouble(n, "limit", f"{n} hit a usage limit or needs a sign-in")
         elif until and moment(until) > t and state != "working":
             state = "resting"
         elif until and state != "working":
-            need.append(f"{n}'s rest ended at {until}")
+            trouble(n, "rest " + until, f"{n}'s rest ended at {until}")
         elif state == "idle" and (age is None or age >= IDLE):
-            need.append(f"{n} is idle and did not say why" + (f"; last wrote {ago(age)} ago" if age is not None else ""))
+            trouble(n, "idle", f"{n} is idle and did not say why" + (f"; last wrote {ago(age)} ago" if age is not None else ""))
         elif state == "closed":
-            need.append(f"{n}'s tab can't be found, but its work is not marked done")
+            trouble(n, "closed", f"{n}'s tab can't be found, but its work is not marked done")
+        elif state == "working" and age is not None and age >= STALE:
+            trouble(n, "stale", f"{n} is busy but has written no progress for {ago(age)}")
         agents[n] = dict(title=title, machine=machine, state=state, until=until, note=note, status_age_minutes=age)
     seen = [a["state"] for a in agents.values()]
     end = k["records"].get("_crew", {})
     started = [x for x in seen if x != "not started"]
     if end.get("state") == "finished":
-        state, need = "finished", []
+        state, need, problems = "finished", [], []
     elif "working" in seen:
         state = "running"
     elif not started or all(x in ("closed", "done", "dropped") for x in started):
@@ -760,7 +800,7 @@ def judge(k, silent, t=None, old=OLD):
     last = moment(end["at"]) if state == "finished" else max(signs, default=0)
     days = (t - last) / 86400
     fresh = "now" if state == "running" else "new" if days < 1 else "recent" if days < old else "old"
-    return dict(name=k["name"], state=state, freshness=fresh, last_active=stamp(datetime.datetime.fromtimestamp(last, datetime.timezone.utc)) if last else None, last_active_minutes=int((t - last) / 60) if last else None, lead=k["lead"], lead_state=agents.get(k["lead"], {}).get("state", "none"), counts=count, note=end.get("note", ""), needs_attention=need, agents=agents,
+    return dict(name=k["name"], state=state, freshness=fresh, last_active=stamp(datetime.datetime.fromtimestamp(last, datetime.timezone.utc)) if last else None, last_active_minutes=int((t - last) / 60) if last else None, lead=k["lead"], lead_state=agents.get(k["lead"], {}).get("state", "none"), counts=count, note=end.get("note", ""), needs_attention=need, problems=problems, agents=agents,
                 machines=k["machines"], board_age_minutes=int((t - k["board"]) / 60) if k["board"] else None, complete=not silent)
 
 
@@ -810,6 +850,146 @@ def cmd_crews(a):
     if a.check:
         return 11 if silent else 10 if any(c["needs_attention"] for c in crews if c["freshness"] != "old") else 0
     return 0
+
+
+AGAIN, GIVE_UP = 30, 3      # minutes between two reminders, and how many before it goes one step up
+
+
+def nudge_steps(crews, before, t):
+    """Who has to hear what now. First the agent itself, then its lead, then the user. Pure, so that it can be tested."""
+    out, after = [], {}
+    for c in crews:
+        if c["freshness"] == "old" or c["state"] == "finished":
+            continue
+        for p in c["problems"]:
+            n, key = p["agent"], f"{c['name']}/{p['agent']}/{p['kind']}"
+            b = before.get(key, dict(told=0, at=0))
+            after[key] = b
+            if t - b["at"] < AGAIN * 60 or b["told"] > 2 * GIVE_UP:
+                continue
+            deaf = p["kind"] in ("question", "limit", "closed") or p["kind"].startswith("handed")      # a message would not reach it, would answer a dialog, or is not for it
+            lead = c["lead"]
+            lead_deaf = c["agents"].get(lead, {}).get("state") not in ("working", "idle", "resting")
+            if b["told"] < GIVE_UP and not deaf:
+                to = n
+            elif n != lead and not lead_deaf and b["told"] < 2 * GIVE_UP:
+                to = lead
+            else:
+                to = "the user"
+                b = dict(b, told=2 * GIVE_UP)
+            after[key] = dict(told=b["told"] + 1, at=t)
+            out.append(dict(crew=c["name"], to=to, about=n, text=p["text"], key=key))
+    return out, after
+
+
+def cmd_nudge(a):
+    """Follow up on every crew: remind whoever stopped, then tell the lead, then the user."""
+    fleet = user_fleet()
+    found, silent = scan(fleet, a.names[0] if len(a.names) == 1 else None)
+    crews = [judge(k, silent) for _, k in sorted(found.items()) if not a.names or k["name"] in a.names]
+    p = pathlib.Path("~/.local/share/crewcall/nudged.json").expanduser()
+    try:
+        before = json.loads(p.read_text())
+    except (OSError, ValueError):
+        before = {}
+    revived = {}
+    for c in crews:      # every tab is gone, as after a restart: open the crew again, if its crew.ini says revive = yes
+        k, mark = found[c["name"]], c["name"] + "/_revive"
+        if c["state"] != "stopped" or k["revive"] != "yes" or silent or time.time() - before.get(mark, dict(at=0))["at"] < 3 * 3600:
+            continue
+        m = k["tabs"][c["lead"]][0].split()[1] if c["lead"] in k["tabs"] else next(iter(k["machines"]))
+        print(f"{'opening' if a.send else 'would open'} {c['name']} again on {m}")
+        revived[mark] = dict(told=0, at=time.time())
+        if a.send:
+            own = socket.gethostname().split(".")[0].lower()
+            me = m if fleet.machines[m]["ssh"].split("@")[-1].split(".")[0].lower() == own else None
+            r = shell(fleet, m, me, f"cd {quoted_home(k['machines'][m])} && ./crewcall start --resume all", timeout=600)
+            print("  " + (text(r) if r.returncode == 0 else "failed: " + error(r)).replace("\n", "\n  "))
+            if r.returncode == 0:
+                c["problems"] = []
+    revived.update({k: v for k, v in before.items() if k.endswith("/_revive") and k not in revived})
+    steps, after = nudge_steps(crews, before, time.time())
+    after.update(revived)
+    groups = {}
+    for s in steps:
+        groups.setdefault((s["crew"], s["to"]), []).append(s)
+    for (crew, to), what in groups.items():
+        own = [s["text"] for s in what if s["about"] == to]
+        others = [s["text"] for s in what if s["about"] != to]
+        words = []
+        if own:
+            words.append("; ".join(own) + f". Go on with the next step that is not blocked; every hold and limit still applies. If nothing is left, run crewcall done {to} 'where the proof is', with --waits-for WHO when it has not landed yet. If you must wait, run crewcall rest {to} with an end time and what you wait for. Write in STATUS.md what was finished since last time and what comes next.")
+        if others and to != "the user":
+            words.append("These agents did not react to reminders or cannot be reached: " + "; ".join(others) + ". Look at each one: start it again, give it work that is not blocked, or record why it waits. Only what the user alone can decide goes to the user.")
+        if to == "the user":
+            words = [f"{crew}: " + "; ".join(s["text"] for s in what)]
+        line = " ".join(words)
+        print(f"{'told' if a.send else 'would tell'} {crew} / {to}: {line}")
+        if a.send:
+            try:
+                if to != "the user":
+                    os.environ["CREWCALL_FROM"] = "crewcall, an automatic reminder"
+                    tell_from_anywhere(argparse.Namespace(name=to, crew=crew, text=line))
+                elif fleet.notify:
+                    subprocess.run([w.replace("{text}", line) for w in shlex.split(fleet.notify)], stdin=subprocess.DEVNULL, timeout=30, check=True)
+            except (Problem, OSError, subprocess.SubprocessError) as e:
+                print(f"  not delivered: {e}")
+                if to == "the user":      # the last step must arrive, so try it again next time
+                    after.update({s["key"]: dict(after[s["key"]], told=2 * GIVE_UP, at=0) for s in what})
+    if a.send:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        keep_old = {k: v for k, v in before.items() if silent or (a.names and k.split("/")[0] not in a.names)}
+        p.write_text(json.dumps({**keep_old, **after}))
+    if not steps:
+        print("Nobody needs a reminder now")
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so crews there were not looked at")
+
+
+def cmd_where(a):
+    """Where work went: each crew, what its tabs are called and what each agent does. Words narrow it down."""
+    found, silent = scan(user_fleet(), a.crew, goals=True)
+    words = [w.lower() for w in a.words]
+    rows = []
+    for name, k in found.items():
+        j = judge(k, silent, old=OLD)
+        if j["freshness"] == "old" and not (a.all or a.crew):
+            continue
+        agents = []
+        for n, title in k["agents"].items():
+            g = k["goals"].get(n, {})
+            short = " ".join((name, n, title, g.get("goal", ""), k["about"])).lower()
+            if all(w in short for w in words):
+                rank = 2
+            elif all(w in short or w in g.get("text", "").lower() for w in words):
+                rank = 1
+            else:
+                continue
+            x = j["agents"][n]
+            agents.append(dict(name=n, title=title, machine=x["machine"], state=x["state"], goal=g.get("goal", ""), rank=rank, lead=n == k["lead"],
+                               tell=f'crewcall tell {n} "..." --crew {name}', read=f"crewcall read {n} --crew {name}"))
+        if agents:
+            agents.sort(key=lambda x: (-x["rank"], not x["lead"]))
+            rows.append(dict(crew=name, state=j["state"], about=k["about"], handed_over_from=k["from"], lead=k["lead"], lead_title=k["agents"].get(k["lead"], k["lead"]),
+                             last_active_minutes=j["last_active_minutes"], agents=agents))
+    rows.sort(key=lambda r: (-max(x["rank"] for x in r["agents"]), r["last_active_minutes"] if r["last_active_minutes"] is not None else 1 << 30))
+    if a.json:
+        print(json.dumps(dict(schema=SCHEMA, at=stamp(), complete=not silent, unreachable=silent, crews=rows), indent=1))
+        return
+    for r in rows:
+        print(f"{r['crew']}: {r['state']}. Talk to {r['lead_title']} ({r['lead']})." + (f" {r['about']}" if r["about"] else "") + (f" Handed over from {r['handed_over_from']}." if r["handed_over_from"] else ""))
+        for x in r["agents"]:
+            print(f"  {x['title']}" + (f" ({x['name']})" if x["name"] != x["title"] else "") + f" on {x['machine'] or 'no machine yet'}, {x['state']}")
+            if x["goal"]:
+                print(f"      {x['goal'] if len(x['goal']) <= 160 else x['goal'][:157].rstrip() + '...'}")
+        print()
+    if rows:
+        r = rows[0]
+        print(f'Ask one: crewcall tell {r["agents"][0]["name"]} "..." --crew {r["crew"]}')
+    else:
+        print("Nobody found" + (f" for: {' '.join(a.words)}" if words else "") + ". Add --all to look in old crews too." * (not a.all))
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so this list may be incomplete")
 
 
 def cmd_news(a):
@@ -867,6 +1047,85 @@ def tell_from_anywhere(a):
     print(f"told {a.name} on {w[1]}")
 
 
+def own_name(fleet):
+    own = socket.gethostname().split(".")[0].lower()
+    for m, k in fleet.machines.items():
+        if k["ssh"] == "local" or own in (m.lower(), k["ssh"].split("@")[-1].split(".")[0].lower()):
+            return m
+    seen = everywhere(fleet, lambda m: text(shell(fleet, m, None, "hostname", timeout=10)).split(".")[0].lower())
+    return next((m for m, h in seen.items() if h == own), own)
+
+
+def typed(path, uuid=None, said=None):
+    """The newest message a person typed in a Claude session, with what it answered.
+    Claude Code marks who each message came from. Text that crewcall itself put
+    into a terminal looks typed as well, so its opening words are refused."""
+    question, found = b"", None
+    with open(path, "rb") as f:
+        for line in f:
+            if b'"role":"assistant"' in line and b'"type":"text"' in line and line.startswith(b'{"parentUuid"'):
+                question = line
+            elif b'"kind":"human"' in line and (uuid is None or uuid.encode() in line):
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                part = d.get("attachment") if d.get("type") == "attachment" else d if d.get("type") == "user" else None
+                if not isinstance(part, dict) or part.get("origin") != {"kind": "human"} or d.get("isSidechain") or (uuid and d.get("uuid") != uuid):
+                    continue
+                words = part.get("prompt") if part is not d else (d.get("message") or {}).get("content")
+                if isinstance(words, list):
+                    words = " ".join(x.get("text", "") for x in words if isinstance(x, dict) and x.get("type") == "text")
+                words = (words or "").strip() if isinstance(words, str) else ""
+                if words and "[message from " not in words and "delivered by cmux" not in words and (said is None or " ".join(said.lower().split()) in " ".join(words.lower().split())):
+                    found = dict(uuid=d["uuid"], time=d.get("timestamp", ""), words=words, question=question)
+    if found:
+        try:
+            parts = json.loads(found["question"])["message"]["content"]
+            found["question"] = " ".join(x.get("text", "") for x in parts if x.get("type") == "text").strip()
+        except (ValueError, KeyError, TypeError):
+            found["question"] = ""
+    return found
+
+
+def transcript():
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    roots = [pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser(), pathlib.Path("~/.claude").expanduser()]
+    for r in roots:
+        for p in (r / "projects").glob(f"*/{session}.jsonl") if session else []:
+            return p
+    raise Problem("This works from the Claude session in which the user answered. Anywhere else, quote their words and say where they said them.")
+
+
+def cmd_yes(a):
+    path = transcript()
+    m = typed(path, said=a.said)
+    if not m:
+        raise Problem("The user typed nothing like that in this session. Nothing was sent.")
+    proof = f"{own_name(user_fleet())}:{path.resolve()}:{m['uuid']}"
+    a.text = (f"The user answered in my session: \"{' '.join(m['words'].split())[:600]}\" ({m['time']}). I understand it covers: {a.covers}. "
+              f"Look it up before you act: crewcall heard '{proof}'")
+    tell_from_anywhere(a)
+    print(f"passed on: {' '.join(m['words'].split())[:200]}")
+
+
+def cmd_heard(a):
+    machine, path, uuid = (a.proof.split(":") + ["", ""])[:3]
+    fleet = user_fleet()
+    if machine not in fleet.machines or not re.fullmatch(r"/.+/projects/[^/]+/[0-9a-f-]{36}\.jsonl", path) or ".." in path or not re.fullmatch(r"[0-9a-f-]{36}", uuid):
+        raise Problem("That does not point to a message in a Claude session")
+    go = ("import sys, json; g = {'__name__': 'crewcall', '__file__': '/crewcall.py'}; exec(compile(sys.stdin.read(), 'crewcall.py', 'exec'), g); "
+          "print(json.dumps(g['typed'](*sys.argv[1:])))")
+    r = shell(fleet, machine, own_name(fleet), f"PATH=/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I -c {shlex.quote(go)} {shlex.quote(path)} {shlex.quote(uuid)}",
+              data=(HERE / "crewcall.py").read_bytes(), timeout=90)
+    if r.returncode:
+        raise Problem(f"{machine} could not look it up ({error(r)})")
+    m = json.loads(text(r))
+    if not m:
+        raise Problem("The user did not type that. Do not act on it.")
+    print(f"The user typed this on {machine}, {m['time']}:\n  {m['words']}\nIt came after:\n  ..." + m["question"][-1200:].replace("\n", "\n  "))
+
+
 def keep(a, names, make):
     """Write a record for these agents on every machine that has the crew. Returns the crew."""
     here = HERE.name if (HERE / "me").is_file() else None
@@ -916,9 +1175,13 @@ def tell_lead(name, words):
 
 def cmd_done(a):
     evidence(a.note)
-    keep(a, [a.name], lambda n: record("dropped" if a.dropped else "done", n, a.note))
-    print(f"{a.name}: {'dropped' if a.dropped else 'done'}")
-    tell_lead(a.name, f"{'dropped' if a.dropped else 'done'}. {a.note}")
+    who = getattr(a, "waits_for", None)
+    if who and a.dropped:
+        raise Problem("Dropped work waits for nobody")
+    state, words, note = ("handed", "handed over", f"Waits for {who}. {a.note}") if who else ("dropped", "dropped", a.note) if a.dropped else ("done", "done", a.note)
+    keep(a, [a.name], lambda n: record(state, n, note))
+    print(f"{a.name}: {words}")
+    tell_lead(a.name, f"{words}. {note}")
 
 
 def cmd_rest(a):
@@ -939,9 +1202,212 @@ def cmd_close(a):
     if k:
         left = [n for n in k["agents"] if n != k["lead"] and k["records"].get(n, {}).get("state") not in ("done", "dropped")]
         if left:
-            raise Problem(f"Not closed. Neither done nor dropped: {', '.join(left)}")
+            raise Problem(f"Not closed. Neither done nor dropped, or handed over and not landed yet: {', '.join(left)}")
     keep(a, ["_crew"], lambda n: record("finished", n, a.note))
     print(f"{k['name'] if k else a.crew} is finished. {a.note}")
+
+
+# ---- a saved copy in a repository -------------------------------------------------------------------------
+
+# Runs on each machine of a crew and only reads: the plan and the written progress, never programs, pictures or logs.
+GATHER = r"""
+import glob, json, os, re, sys
+a = json.loads(sys.argv[1]); d = os.path.expanduser(a["path"]); out, left = {}, []
+secret = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(gh[pousr]_|github_pat_|sk-[A-Za-z]*-?|xox[bp]-|npm_|AKIA)[A-Za-z0-9_-]{16,}")
+for g in ["*.md", "crew.ini", "placement.ini"] + [n + "/*.md" for n in a["folders"]]:
+    for p in sorted(glob.glob(os.path.join(d, g))):
+        r = os.path.relpath(p, d)
+        if os.path.islink(p) or os.path.islink(os.path.dirname(p)) or not os.path.isfile(p): continue
+        if os.path.getsize(p) > 1 << 20: left.append(r + " (over 1 MB)"); continue
+        t = open(p, errors="replace").read()
+        if secret.search(t): left.append(r + " (looks like it holds a key)"); continue
+        out[r] = [os.path.getmtime(p), t]
+print(json.dumps([out, left]))
+"""
+
+
+def notebook(fleet):
+    """Our own small checkout of the repository that keeps plans and progress. Nobody works in it by hand."""
+    if not fleet.save_to:
+        raise Problem("Set save_to = GIT-ADDRESS under [fleet] in fleet.ini first; choose a private repository")
+    d = pathlib.Path("~/.local/share/crewcall/saved").expanduser() / hashlib.sha256(fleet.save_to.encode()).hexdigest()[:12]
+    if not (d / ".git").exists():
+        d.parent.mkdir(parents=True, exist_ok=True)
+        git(None, "clone", "-q", "--depth=1", "--filter=blob:none", "--no-checkout", fleet.save_to, str(d))
+        git(d, "sparse-checkout", "set", fleet.save_in)
+    return d
+
+
+def git(d, *args):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")}
+    r = subprocess.run(["git", *(["-C", str(d)] if d else []), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=180)
+    if r.returncode:
+        raise Problem(f"git {args[0]}: {error(r)}")
+    return text(r)
+
+
+def fresh(d):
+    if not git(d, "ls-remote", "--heads", "origin"):
+        return                                   # nothing in it yet, which a shallow fetch calls an error
+    git(d, "fetch", "-q", "--depth=1", "origin", "HEAD")
+    git(d, "reset", "-q", "--hard", "FETCH_HEAD")      # also drops a save of ours that was not accepted
+
+
+def resume_page(k, files, planned):
+    """What a newcomer needs, made from what the agents wrote themselves."""
+    lead, line = k["lead"], lambda t, n=300: " ".join(t.split())[:n]
+    out = [f"# {k['name']}", "", *([k["about"], ""] if k["about"] else []),
+           *([f"Handed over from {k['from']}.", ""] if k["from"] else []),
+           ("**Planned, not started yet.**" if planned else f"**State:** {k['records']['_crew']['state'] + '. ' + k['records']['_crew']['note'] if '_crew' in k['records'] else 'started'}.") + f" The lead is {k['agents'].get(lead, lead)} (`{lead}`).", "",
+           "## Pick it up", "",
+           f"1. Is it still running? `crewcall crews {k['name']}`. If so, talk to the lead: `crewcall tell {lead} \"...\" --crew {k['name']}`. Never start a second one beside it.",
+           "2. Read " + ", ".join(f"[{f}]({f})" for f in ("STATE.md", "BOARD.md", "QUESTIONS.md", f"{lead}/STATUS.md", f"{lead}/START.md", "RULES.md") if f in files) + ". Then the START.md and STATUS.md of the agent you take over.",
+           "3. Check in the projects themselves what has landed since; these notes may be a little behind.",
+           *(["4. Start it: `crewcall launch` with this folder, once the user wants it to start."] if planned else
+             [f"4. Continue an agent that stopped, on {', '.join(f'{m} in `{p}`' for m, p in k['machines'].items())}: `./crewcall start --resume NAME`, or `all` after a restart; whoever still runs is left alone.",
+              "5. If that folder is gone: `crewcall launch` with a copy of this folder. Everybody then starts from the STATUS.md saved here."]),
+           "", "## Who does what", "", "| Tab | Name | Last said | Goal | Notes |", "|---|---|---|---|---|"]
+    for n, title in sorted(k["agents"].items(), key=lambda x: x[0] != lead):
+        r = k["records"].get(n, {})
+        said = f"{r['state']} {r['at'][:16]}Z" + (f", until {r['until']}" if r.get("until") else "") + (f": {line(r['note'])}" if r.get("note") else "") if r else "not started"
+        row = [title, f"`{n}`", said, line(k["goals"].get(n, {}).get("goal", ""), 200), " ".join(f"[{f[:-3].lower()}]({n}/{f})" for f in ("START.md", "STATUS.md") if f"{n}/{f}" in files)]
+        out.append("| " + " | ".join(c.replace("|", "/") for c in row) + " |")
+    return "\n".join(out) + "\n\nMade by `crewcall save`; do not edit this page, it is written again.\n"
+
+
+def save(fleet, name, folder=None):
+    """Copy a crew's plan and progress into the repository. Returns (what happened, what was left out)."""
+    if folder:
+        crew = Crew(folder)
+        name, head = crew.name, dict(ini(crew.dir / "crew.ini")["crew"])
+        k = dict(name=name, lead=crew.lead, about=head.get("about", ""), machines={"here": str(crew.dir)}, records={}, goals={}, agents={n: x["title"] for n, x in crew.agents.items()}, **{"from": head.get("from", "")})
+        for n in crew.agents:
+            m = re.search(r"(?im)^(?:#+[ \t]*)?(?:\d+\.[ \t]*)?Goal\b[ \t]*:?[ \t]*\n*(.+)", (crew.dir / n / "START.md").read_text(errors="replace").replace("**", ""))
+            k["goals"][n] = dict(goal=m.group(1) if m else "")
+        silent, run = {}, {"here": None}
+    else:
+        found, silent = scan(fleet, name, screens=False, goals=True)
+        if name not in found:
+            raise Problem(f"No crew called {name}" + (f"; {', '.join(silent)} did not answer" if silent else ""))
+        k = found[name]
+        own = socket.gethostname().split(".")[0].lower()
+        run = {m: m if fleet.machines[m]["ssh"].split("@")[-1].split(".")[0].lower() == own else None for m in k["machines"]}
+    if not NAME.match(name):
+        raise Problem(f"Crew name '{name}' cannot be a folder name")
+    files, left, lost = {}, [], list(silent)
+    for m, me in run.items():
+        ask = shlex.quote(json.dumps(dict(path=k["machines"][m], folders=[*k["agents"], "notes"])))
+        f = Fleet.__new__(Fleet) if folder else fleet
+        if folder:
+            f.machines = {"here": dict(ssh="local")}
+        r = shell(f, m, me, f"PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH python3 -I - {ask}", data=GATHER.encode(), timeout=60)
+        if r.returncode:
+            lost.append(m)
+            continue
+        got, skipped = json.loads(text(r))
+        left += skipped
+        for n, (at, t) in got.items():
+            if n != SAVED and (n not in files or at > files[n][0]):      # the newest copy of a file wins
+                files[n] = (at, t)
+    if not files:
+        raise Problem("Nothing could be read, so nothing was saved")
+    files = {n: t for n, (_, t) in files.items()}
+    files[SAVED] = resume_page(k, files, bool(folder))
+    d = notebook(fleet)
+    for i in range(4):
+        fresh(d)
+        top = d / fleet.save_in / name
+        was = re.search(r"(?m)^Saved (\S+)\.$", (top / SAVED).read_text()) if (top / SAVED).exists() else None
+        if folder and (top / SAVED).exists() and "**Planned, not started yet.**" not in (top / SAVED).read_text():
+            raise Problem(f"{name} was already started; save it with --crew {name}, or give the new plan another name")
+        if top.exists() and not lost:      # a file that is gone everywhere goes here too; git keeps the old ones
+            for p in top.rglob("*"):
+                if p.is_file() and str(p.relative_to(top)) not in files and not any(x.startswith(str(p.relative_to(top))) for x in left):
+                    p.unlink()
+        for n, t in files.items():
+            (top / n).parent.mkdir(parents=True, exist_ok=True)
+            (top / n).write_text(t + (f"Saved {was.group(1) if was else stamp()}.\n" if n == SAVED else ""))
+        rows = []
+        for p in sorted((d / fleet.save_in).glob("*/" + SAVED)):
+            about = next((l for l in p.read_text().splitlines()[2:] if l.strip()), "")
+            rows.append(f"- [{p.parent.name}]({p.parent.name}/{SAVED}): {about}")
+        (d / fleet.save_in / "README.md").write_text("# Crews\n\nPlans and progress, saved by crewcall. Open a crew's page to see who has what and how to go on.\n\n" + "\n".join(rows) + "\n")
+        git(d, "add", "-A", "--", fleet.save_in)
+        if not git(d, "status", "--porcelain", "--", fleet.save_in):
+            return "nothing new", left, lost
+        (top / SAVED).write_text(files[SAVED] + f"Saved {stamp()}.\n")      # the time alone is no reason to save
+        git(d, "add", "-A", "--", fleet.save_in)
+        git(d, "commit", "-q", "-m", f"Save {name}: plan and progress [skip ci]")
+        try:
+            git(d, "push", "-q", "origin", "HEAD")
+            return "saved", left, lost
+        except Problem:      # somebody else pushed first: take theirs and write ours again
+            if i == 3:
+                raise
+            time.sleep(1 + i)
+
+
+def note_file(name):
+    return pathlib.Path("~/.local/share/crewcall").expanduser() / f"save-{name}.json"
+
+
+def cmd_save(a):
+    here = Crew(HERE).name if (HERE / "me").is_file() else None
+    if not a.folder and not (a.crew or here):
+        raise Problem("Say what to save: a plan folder, or --crew NAME")
+    fleet, name = user_fleet(), a.crew or (None if a.folder else here)
+    p = note_file(name or "plan")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.parent / "save.lock", "w") as lock:
+        __import__("fcntl").flock(lock, 2)       # one at a time on this machine; they share a checkout
+        try:
+            what, left, lost = save(fleet, name, a.folder)
+        except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as e:
+            p.write_text(json.dumps(dict(at=stamp(), error=str(e))))
+            raise Problem(f"Not saved. {e}")
+        p.write_text(json.dumps(dict(at=stamp(), error="")))
+    print(f"{name or Crew(a.folder).name}: {what}, in {fleet.save_in}/{name or Crew(a.folder).name} of {fleet.save_to}")
+    for x in left:
+        print(f"left out: {x}")
+    for m in lost:
+        print(f"{m} did not answer; its newest notes are not in it")
+
+
+def save_soon(name, minutes=30):
+    """Save in the background, at most once in a while, so that nobody has to remember it."""
+    try:
+        p = note_file(name)
+        if not user_fleet().save_to or (p.exists() and time.time() - p.stat().st_mtime < minutes * 60):
+            return
+        p.parent.mkdir(parents=True, exist_ok=True)
+        old = p.read_text() if p.exists() else "{}"
+        p.write_text(old)
+        subprocess.Popen([sys.executable, "-I", str(HERE / "crewcall.py"), "save", "--crew", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (Problem, OSError):
+        pass
+
+
+def cmd_resume(a):
+    """Everything a newcomer needs to go on with a crew, from the repository, and whether it still runs."""
+    fleet = user_fleet()
+    d = notebook(fleet)
+    fresh(d)
+    top = d / fleet.save_in
+    names = [p.parent.name for p in sorted(top.glob("*/" + SAVED))]
+    if a.name not in names:
+        if a.name:
+            raise Problem(f"No saved crew called {a.name}. Saved: {', '.join(names) or 'none'}")
+        return print((top / "README.md").read_text() if names else "No crew has been saved yet")
+    print((top / a.name / SAVED).read_text())
+    print(f"Read the files in {top / a.name}; do not edit them there.")
+    found, silent = scan(fleet, a.name)
+    if a.name in found:
+        j = judge(found[a.name], silent)
+        print(f"Live now: {j['state']}. " + ", ".join(f"{n} {x['state']}" for n, x in j["agents"].items()))
+    else:
+        print("Live now: not found on any machine that answered")
+    for m, why in silent.items():
+        print(f"{m} did not answer ({why}), so it may still run there")
 
 
 def main(argv=None):
@@ -959,24 +1425,35 @@ def main(argv=None):
     add("plan", cmd_plan, "check a plan folder and show which agent goes where", ("folder", {}))
     add("sync", cmd_sync, "copy a plan to its machines", ("folder", {}))
     add("launch", cmd_launch, "copy a plan and start the lead and the first group", ("folder", {}))
-    add("start", cmd_start, "start agents or a group (in a run folder)", ("names", dict(nargs="+")), resume)
+    add("start", cmd_start, "start agents, a group, or with 'all' everybody who had started and is not done (in a run folder)", ("names", dict(nargs="+")), resume)
     add("tell", cmd_tell, "send a message to an agent", ("name", {}), ("text", {}), crew)
+    add("yes", cmd_yes, "pass the user's answer on to another agent, with a pointer to where they typed it", ("name", {}), ("--crew", dict(required=True, help="which crew")),
+        ("--covers", dict(required=True, help="what the answer allows, no wider than the question")), ("--said", dict(help="words from the answer; otherwise the newest message")))
+    add("heard", cmd_heard, "look up an answer that another agent passed on", ("proof", {}))
     add("read", cmd_read, "show an agent's screen", ("name", {}), crew)
     add("checkin", cmd_checkin, "say that you are there", ("name", {}), ("note", dict(nargs="?", default="")))
     add("status", cmd_status, "show who runs, who checked in and when each last wrote")
     add("crews", cmd_crews, "show every crew on every machine, its lead and what needs somebody", ("name", dict(nargs="?")), ("--json", dict(action="store_true")),
         ("--all", dict(action="store_true", help="also show old crews")), ("--old-after", dict(type=float, default=OLD, metavar="DAYS")),
         ("--check", dict(action="store_true", help="exit 10 when something needs somebody, 11 when a machine did not answer")))
+    add("where", cmd_where, "where work went: the crews, the names of their tabs and what each agent does", ("words", dict(nargs="*", help="what you are looking for, such as: stuck note")),
+        ("--crew", dict(help="only this crew")), ("--all", dict(action="store_true", help="also look in old crews")), ("--json", dict(action="store_true")))
     add("news", cmd_news, "what agents reported lately, from every crew", ("name", dict(nargs="?")), ("--hours", dict(type=float, default=24)), ("--json", dict(action="store_true")))
-    add("done", cmd_done, "say that an agent's work is proven", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), crew)
+    add("done", cmd_done, "say that an agent's work is proven and has landed", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), ("--waits-for", dict(metavar="WHO", help="it is finished but has not landed; who has to act")), crew)
     add("rest", cmd_rest, "say that agents pause on purpose, and until when", ("names", dict(nargs="+")), ("--until", dict(required=True)), ("--reason", dict(required=True)), crew)
     add("close", cmd_close, "the lead ends the crew once everybody is done", ("note", {}), crew)
+    add("nudge", cmd_nudge, "follow up on agents that stopped: show who would be reminded, or remind them with --send", ("names", dict(nargs="*", help="only these crews")), ("--send", dict(action="store_true")))
+    add("save", cmd_save, "copy a plan, or a crew's plan and progress, into the repository", ("folder", dict(nargs="?", help="a plan that has not been launched")), crew)
+    add("resume", cmd_resume, "what somebody needs to pick a crew up; without a name, the saved crews", ("name", dict(nargs="?")))
     add("_open", cmd_open, None, ("name", {}), resume)
     add("_run", cmd_run, None, ("name", {}), resume)
     add("_send", cmd_send, None, ("name", {}), ("data", {}))
     a = p.parse_args(argv)
     try:
         code = a.fn(a)
+        if a.cmd in ("checkin", "tell", "start", "rest", "done", "close", "sync", "launch"):
+            crew = getattr(a, "crew", None) or (Crew(a.folder) if a.cmd in ("sync", "launch") else Crew(HERE)).name
+            save_soon(crew, 0 if a.cmd in ("done", "close", "sync", "launch") else 30)
         return code if isinstance(code, int) else 0
     except (Problem, subprocess.TimeoutExpired) as e:
         print(f"crewcall: {e}", file=sys.stderr)
