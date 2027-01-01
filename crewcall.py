@@ -1041,8 +1041,6 @@ def notebook(fleet):
         d.parent.mkdir(parents=True, exist_ok=True)
         git(None, "clone", "-q", "--depth=1", "--filter=blob:none", "--no-checkout", fleet.save_to, str(d))
         git(d, "sparse-checkout", "set", fleet.save_in)
-        if git(d, "branch", "-r"):
-            git(d, "checkout", "-q")
     return d
 
 
@@ -1055,9 +1053,10 @@ def git(d, *args):
 
 
 def fresh(d):
-    git(d, "fetch", "-q", "--depth=1", "origin")
-    if git(d, "branch", "-r"):
-        git(d, "reset", "-q", "--hard", "@{u}")
+    if not git(d, "ls-remote", "--heads", "origin"):
+        return                                   # nothing in it yet, which a shallow fetch calls an error
+    git(d, "fetch", "-q", "--depth=1", "origin", "HEAD")
+    git(d, "reset", "-q", "--hard", "FETCH_HEAD")      # also drops a save of ours that was not accepted
 
 
 def resume_page(k, files, planned):
