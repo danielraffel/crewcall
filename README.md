@@ -50,7 +50,8 @@ Crews are listed as running now, new (last 24 hours), recent (last 7 days) or ol
 
 An empty prompt does not say why it is empty, so agents say it themselves:
 
-- `crewcall done AGENT "where the proof is"`, or `--dropped` with the reason
+- `crewcall done AGENT "where the proof is"` once it has landed, or `--dropped` with the reason
+- `crewcall done AGENT "where the proof is" --waits-for WHO`: finished, but somebody else must review, send or merge it. It shows as "handed over" and does not count as done; after six hours the lead is told
 - `crewcall rest AGENT... --until 2030-01-31T17:00Z --reason "what it waits for"`: quiet until then, and flagged after that
 - `crewcall close "what was checked"`: the lead ends the crew. It refuses while anybody is neither done nor dropped, or while a machine is silent.
 

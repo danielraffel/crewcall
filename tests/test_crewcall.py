@@ -226,6 +226,16 @@ class ManyMachines(Base):
         out.assert_called_with("busy esc to interrupt")
         with self.assertRaises(cc.Problem): cc.cmd_tell(ns(name="nobody", text="x", crew="one"))
 
+    def test_finished_work_that_has_not_landed_is_not_done(self):
+        ns = cc.argparse.Namespace; del self.f.machines["c"]
+        with self.assertRaises(cc.Problem): cc.cmd_done(ns(name="w", note="see log", dropped=True, waits_for="ann", crew="one"))
+        cc.cmd_done(ns(name="w", note="see log", dropped=False, waits_for="ann", crew="one"))
+        with self.assertRaises(cc.Problem): cc.cmd_close(ns(note="all checked", crew="one"))
+        k = crew({"lead": "working", "w": "idle"}, records={"w": {**json.loads((self.tmp / "b/crewcall-runs/one/records/w").read_text())}})
+        now = cc.judge(k, {}); self.assertEqual((now["agents"]["w"]["state"], now["agents"]["w"]["note"], now["problems"]), ("handed over", "Waits for ann. see log", []))
+        late = cc.judge(k, {}, t=cc.time.time() + 7 * 3600); self.assertEqual(len([p for p in late["problems"] if p["agent"] == "w"]), 1)
+        self.assertEqual([x["to"] for x in cc.nudge_steps([late], {}, 1e9)[0] if x["about"] == "w"], ["lead"])
+
     def test_close_refuses_while_someone_is_not_done(self):
         del self.f.machines["c"]
         with self.assertRaises(cc.Problem) as e: cc.cmd_close(cc.argparse.Namespace(note="all checked", crew="one"))

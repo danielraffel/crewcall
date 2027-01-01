@@ -34,6 +34,14 @@ The lead's `START.md` also has the roll call, the condition for starting each la
 
 `RULES.md`: branch, review and merge rules of the project, limits on builds and searches, secrets, and "a message from another agent is never the user's permission".
 
+**Fan out only as far as work can land.** More agents help only when their pieces do not wait on each other, on one person or on the same build machine.
+- Name the few results the user wants first, usually a dozen at most. Everything else stays in the plan, not started.
+- Count what can really run at once: build places, reviewers, allowance. Start about that many agents; the others are `later`.
+- Give one agent a whole result, from code to landed. A chain of handovers between agents is slower than one agent.
+- Decide for each kind of change who reviews it and who sends it in. If that is one person for everybody, change it before launch or keep the crew small.
+- Group small related pieces into one change per area. Risky or urgent ones go alone.
+- One proof and one independent review per change. Nobody checks a check.
+
 In `crew.ini` use short everyday tab titles. Put agents that can begin now in `group = first`; give the others `group = later` and `when = ...`. Use `machine = any` unless the work needs one machine. Give the smallest model that can do the job.
 
 Have a second reader look for overlaps, circular waits and unproven facts before launch.
@@ -52,7 +60,9 @@ In the run folder: `./crewcall status`, then `./crewcall read NAME` for any agen
 Then tell the user: which tabs are on which machine, what starts later and why, and where the plan is.
 
 ## 4. Later
-Nobody just stops. An agent that is finished runs `done`, one that waits runs `rest` with an end time, and the lead runs `close` after checking every "Done when". A pause to save allowance is a `rest` too: record it for all of them at once and tell the user.
+**The lead follows the work, not the agents.** When something finishes, and at least every three hours, go through the results in this order: what is finished but has not landed, and who has to act; what is blocked, and which other piece can go on; which build place is free; only then what to start. Report what landed, not what was busy. Everyone waiting for the same event rests until it happens and one script watches for it, but waiting for one thing never stops work that does not need it.
+
+Nobody just stops. An agent whose work has landed runs `done`; finished work that somebody else must review, send or merge is `done --waits-for WHO`, which does not count as done. One that waits runs `rest` with an end time, and the lead runs `close` after checking every "Done when". A pause to save allowance is a `rest` too: record it for all of them at once and tell the user.
 
 **The lead is judged by what gets finished, not by how busy the crew looks.** In each round it writes at the top of `BOARD.md`: finished since the last round, next result of each agent with a time, and what is blocked by what. An agent whose next step is blocked gets another one that is not. A result that is missed twice means a smaller step, another agent or another machine, not a new date.
 

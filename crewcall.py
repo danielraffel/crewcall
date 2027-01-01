@@ -27,7 +27,7 @@ PROMPT = ("You are the {name} agent in the {crew} crew. Read START.md in this fo
           "First run `../crewcall checkin {name} 'your first step in a few words'` so that the others know you are there. "
           "Then carry out START.md until everything under 'Done when' is proven. Keep STATUS.md in this folder current. "
           "`../crewcall tell NAME 'text'` sends a message to another agent; `../crewcall status` lists everyone. "
-          "Never just stop: when everything is proven run `../crewcall done {name} 'where the proof is'`; when you must wait run "
+          "Never just stop: when everything is proven and has landed run `../crewcall done {name} 'where the proof is'`, and when it is finished but somebody else must review, send or merge it add `--waits-for WHO`; when you must wait run "
           "`../crewcall rest {name} --until TIME --reason 'what you wait for'`.")
 os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
 
@@ -638,6 +638,7 @@ for name, d in places:
     out.append(c)
 print(json.dumps(out))
 """
+HANDED = 6             # hours that finished work may wait for somebody before its lead hears of it
 IDLE = 10          # minutes an agent may sit at an empty prompt before that is worth telling
 OLD = 7            # days without any sign of life, or since it was finished, after which a crew is old
 SCHEMA = 1
@@ -758,6 +759,11 @@ def judge(k, silent, t=None, old=OLD):
         until = r.get("until", "") if r.get("state") == "rest" else ""
         if r.get("state") in ("done", "dropped") and state != "working":
             state = r["state"]
+        elif r.get("state") == "handed" and state not in ("working", "question", "limit"):
+            state = "handed over"
+            waited = (t - moment(r["at"])) / 3600
+            if waited >= HANDED:
+                trouble(n, "handed " + r["at"], f"{n} finished {int(waited)} h ago and it has still not landed. {note}")
         elif state == "question":
             trouble(n, "question", f"{n} is waiting for an answer")
         elif state == "limit":
@@ -861,7 +867,7 @@ def nudge_steps(crews, before, t):
             after[key] = b
             if t - b["at"] < AGAIN * 60 or b["told"] > 2 * GIVE_UP:
                 continue
-            deaf = p["kind"] in ("question", "limit", "closed")      # a message would not reach it, or would answer a dialog
+            deaf = p["kind"] in ("question", "limit", "closed") or p["kind"].startswith("handed")      # a message would not reach it, would answer a dialog, or is not for it
             lead = c["lead"]
             lead_deaf = c["agents"].get(lead, {}).get("state") not in ("working", "idle", "resting")
             if b["told"] < GIVE_UP and not deaf:
@@ -912,7 +918,7 @@ def cmd_nudge(a):
         others = [s["text"] for s in what if s["about"] != to]
         words = []
         if own:
-            words.append("; ".join(own) + f". Go on with the next step that is not blocked; every hold and limit still applies. If nothing is left, run crewcall done {to} 'where the proof is'. If you must wait, run crewcall rest {to} with an end time and what you wait for. Write in STATUS.md what was finished since last time and what comes next.")
+            words.append("; ".join(own) + f". Go on with the next step that is not blocked; every hold and limit still applies. If nothing is left, run crewcall done {to} 'where the proof is', with --waits-for WHO when it has not landed yet. If you must wait, run crewcall rest {to} with an end time and what you wait for. Write in STATUS.md what was finished since last time and what comes next.")
         if others and to != "the user":
             words.append("These agents did not react to reminders or cannot be reached: " + "; ".join(others) + ". Look at each one: start it again, give it work that is not blocked, or record why it waits. Only what the user alone can decide goes to the user.")
         if to == "the user":
@@ -1090,9 +1096,13 @@ def tell_lead(name, words):
 
 def cmd_done(a):
     evidence(a.note)
-    keep(a, [a.name], lambda n: record("dropped" if a.dropped else "done", n, a.note))
-    print(f"{a.name}: {'dropped' if a.dropped else 'done'}")
-    tell_lead(a.name, f"{'dropped' if a.dropped else 'done'}. {a.note}")
+    who = getattr(a, "waits_for", None)
+    if who and a.dropped:
+        raise Problem("Dropped work waits for nobody")
+    state, words, note = ("handed", "handed over", f"Waits for {who}. {a.note}") if who else ("dropped", "dropped", a.note) if a.dropped else ("done", "done", a.note)
+    keep(a, [a.name], lambda n: record(state, n, note))
+    print(f"{a.name}: {words}")
+    tell_lead(a.name, f"{words}. {note}")
 
 
 def cmd_rest(a):
@@ -1113,7 +1123,7 @@ def cmd_close(a):
     if k:
         left = [n for n in k["agents"] if n != k["lead"] and k["records"].get(n, {}).get("state") not in ("done", "dropped")]
         if left:
-            raise Problem(f"Not closed. Neither done nor dropped: {', '.join(left)}")
+            raise Problem(f"Not closed. Neither done nor dropped, or handed over and not landed yet: {', '.join(left)}")
     keep(a, ["_crew"], lambda n: record("finished", n, a.note))
     print(f"{k['name'] if k else a.crew} is finished. {a.note}")
 
@@ -1347,7 +1357,7 @@ def main(argv=None):
     add("where", cmd_where, "where work went: the crews, the names of their tabs and what each agent does", ("words", dict(nargs="*", help="what you are looking for, such as: stuck note")),
         ("--crew", dict(help="only this crew")), ("--all", dict(action="store_true", help="also look in old crews")), ("--json", dict(action="store_true")))
     add("news", cmd_news, "what agents reported lately, from every crew", ("name", dict(nargs="?")), ("--hours", dict(type=float, default=24)), ("--json", dict(action="store_true")))
-    add("done", cmd_done, "say that an agent's work is proven", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), crew)
+    add("done", cmd_done, "say that an agent's work is proven and has landed", ("name", {}), ("note", dict(help="where the proof is")), ("--dropped", dict(action="store_true", help="it will not be done; say why")), ("--waits-for", dict(metavar="WHO", help="it is finished but has not landed; who has to act")), crew)
     add("rest", cmd_rest, "say that agents pause on purpose, and until when", ("names", dict(nargs="+")), ("--until", dict(required=True)), ("--reason", dict(required=True)), crew)
     add("close", cmd_close, "the lead ends the crew once everybody is done", ("note", {}), crew)
     add("nudge", cmd_nudge, "follow up on agents that stopped: show who would be reminded, or remind them with --send", ("names", dict(nargs="*", help="only these crews")), ("--send", dict(action="store_true")))
